@@ -247,8 +247,10 @@ class SpotifyIntegrationService:
         *,
         http: SpotifyHttpPort | None = None,
         clock: Callable[[], float] = time.time,
+        owns_repository: bool = False,
     ) -> None:
         self._repository = repository
+        self._owns_repository = bool(owns_repository)
         self._config = config
         self._http = http or UrllibSpotifyHttpClient()
         self._clock = clock
@@ -263,6 +265,15 @@ class SpotifyIntegrationService:
         self._rate_limit_backoff_seconds = SPOTIFY_RATE_LIMIT_INITIAL_BACKOFF_SECONDS
         self._next_playback_poll_at: dict[str, float] = {}
         self._playback_failures: dict[str, SpotifyIntegrationError] = {}
+
+    def close(self) -> None:
+        """Close any repository instance owned directly by this service."""
+
+        if self._owns_repository:
+            self._owns_repository = False
+            close = getattr(self._repository, "close", None)
+            if callable(close):
+                close()
 
     @property
     def callback_uri(self) -> str:
@@ -733,6 +744,13 @@ class SpotifyMusicSource:
 
     def __init__(self, service: SpotifyIntegrationService) -> None:
         self._service = service
+
+    def close(self) -> None:
+        """Close resources owned by the backing Spotify service."""
+
+        close = getattr(self._service, "close", None)
+        if callable(close):
+            close()
 
     def fetch_for_ticker(self, ticker_id: str, settings: DisplaySettings) -> Mapping[str, Any]:
         """Return music content for the requested ticker only."""

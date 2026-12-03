@@ -41,9 +41,17 @@ def create_provider(name, *, spotify=None, catalog=None, database_path=None):
         from sports_ticker.integrations import SpotifyConfig, SpotifyIntegrationService, SpotifyMusicSource
         from sports_ticker.fleet import TickerRepository
         from .music import MusicProvider
+        owns_spotify = spotify is None
         if spotify is None:
-            spotify = SpotifyIntegrationService(TickerRepository(database_path), SpotifyConfig.from_environment())
-        return MusicProvider(SpotifyMusicSource(spotify))
+            spotify = SpotifyIntegrationService(
+                TickerRepository(database_path),
+                SpotifyConfig.from_environment(),
+                owns_repository=True,
+            )
+        provider = MusicProvider(SpotifyMusicSource(spotify))
+        if owns_spotify:
+            provider.own_source()
+        return provider
     if name == "weather":
         from .weather import HybridWeatherProvider
         return HybridWeatherProvider()
@@ -68,7 +76,9 @@ def create_provider(name, *, spotify=None, catalog=None, database_path=None):
     if name == "flights":
         from .flights import FlightsProvider
         from .flight_source import FlightRadarSource
-        return FlightsProvider(FlightRadarSource())
+        provider = FlightsProvider(FlightRadarSource())
+        provider.own_source()
+        return provider
     if name == "clock":
         from .clock import ClockProvider
         return ClockProvider()

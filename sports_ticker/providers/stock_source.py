@@ -30,6 +30,7 @@ _ETF_LOGO_DOMAINS = {
     "IWM": "ishares.com",
     "DIA": "statestreet.com",
 }
+_STOCK_CACHE_MAX = 512
 
 
 class FinnhubStockSource:
@@ -87,9 +88,18 @@ class FinnhubStockSource:
         self._worker.close()
 
     def fetch(self, settings: DisplaySettings) -> Mapping[str, object]:
+        market = self._market_session(self._clock())
         with self._refresh_lock:
             now = self._monotonic()
             self._custom_requests = {symbols: seen for symbols, seen in self._custom_requests.items() if now - seen < 300}
+            self._custom_attempts = {
+                symbol: attempted_at
+                for symbol, attempted_at in self._custom_attempts.items()
+                if now - attempted_at < 300
+            }
+            if len(self._custom_attempts) > _STOCK_CACHE_MAX:
+                newest = sorted(self._custom_attempts.items(), key=lambda entry: entry[1])[-_STOCK_CACHE_MAX:]
+                self._custom_attempts = dict(newest)
             if settings.custom_stock_symbols:
                 self._custom_requests[settings.custom_stock_symbols] = now
                 with self._quote_lock:
@@ -97,18 +107,20 @@ class FinnhubStockSource:
                         if symbol not in self._quotes and now - self._custom_attempts.get(symbol, float("-inf")) >= 30:
                             if symbol not in self._urgent_symbols:
                                 self._urgent_symbols.append(symbol)
-        self._start_all_market_refresh()
+        self._start_all_market_refresh(market)
         records: list[dict[str, object]] = []
+        market_open = bool(market.open)
         for group in MARKET_GROUPS:
-            records.extend(self._group_records(group.id, group.label, group.symbols))
-        records.extend(self._group_records("stock_custom", "Custom", settings.custom_stock_symbols))
+            records.extend(self._group_records(group.id, group.label, group.symbols, market_open=market_open))
+        records.extend(self._group_records("stock_custom", "Custom", settings.custom_stock_symbols, market_open=market_open))
         return {"content": records}
 
-    def _start_all_market_refresh(self) -> None:
+    def _start_all_market_refresh(self, market=None) -> None:
         """Start one shared all-market refresh without delaying a settings change."""
 
         now = self._monotonic()
-        market = self._market_session(self._clock())
+        if market is None:
+            market = self._market_session(self._clock())
         with self._refresh_lock:
             custom_symbols = tuple(dict.fromkeys(symbol for symbols in self._custom_requests for symbol in symbols))
             with self._quote_lock:
@@ -158,8 +170,16 @@ class FinnhubStockSource:
             if closed_session is not None and complete:
                 self._closed_session = closed_session
             if changed:
+                with self._refresh_lock:
+                    active_custom = {symbol for symbols in self._custom_requests for symbol in symbols}
                 with self._quote_lock:
                     self._quotes.update(updates)
+                    if len(self._quotes) > _STOCK_CACHE_MAX:
+                        keep = set(smart_symbols) | active_custom | set(updates)
+                        for stale_symbol in [s for s in self._quotes if s not in keep]:
+                            self._quotes.pop(stale_symbol, None)
+                            if len(self._quotes) <= _STOCK_CACHE_MAX:
+                                break
                     for group in MARKET_GROUPS:
                         if group.id == "stock_momentum":
                             self._selections[group.id] = self._rank_symbols(smart_symbols, popular=0)
@@ -197,6 +217,8 @@ class FinnhubStockSource:
         group_id: str,
         group_label: str,
         symbols: Sequence[str],
+        *,
+        market_open: bool = True,
     ) -> list[dict[str, object]]:
         """Build one selected market list from the shared quote cache."""
 
@@ -225,6 +247,8 @@ class FinnhubStockSource:
                     "situation": {"change": quote["change_amount"]},
                     "status": group_label,
                     "state": "in",
+                    "market_open": market_open,
+                    "price_direction": _price_direction(quote["change_amount"]),
                 }
             )
         return records
@@ -349,6 +373,17 @@ class FinnhubStockSource:
             os.replace(temporary, self._cache_path)
         except OSError:
             temporary.unlink(missing_ok=True)
+
+
+def _price_direction(change_amount: object) -> str:
+    """Classify one formatted price change without requiring clients to parse strings."""
+
+    value = _number(change_amount)
+    if value > 0:
+        return "up"
+    if value < 0:
+        return "down"
+    return "flat"
 
 
 def _stock_logo_url(symbol: str) -> str:

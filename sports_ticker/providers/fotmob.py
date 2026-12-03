@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -113,8 +114,9 @@ class FotMobSoccerProvider:
         self._cache_seconds = float(cache_seconds)
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._monotonic = monotonic or default_monotonic
-        self._details: dict[str, _DetailCacheEntry] = {}
+        self._details: OrderedDict[str, _DetailCacheEntry] = OrderedDict()
         self._details_lock = Lock()
+        self._fetch_executor: Executor | None = None
         self._detail_executor: Executor | None = detail_executor
         self._owns_detail_executor = detail_executor is None
         self._detail_inflight: set[str] = set()
@@ -123,16 +125,43 @@ class FotMobSoccerProvider:
         )
         self._stale_cache = SettingsResultCache()
         self._score_alerts = ScoreAlertTracker()
-        self._score_alerts_by_ticker: dict[str, ScoreAlertTracker] = {}
+        self._score_alerts_by_ticker: OrderedDict[str, ScoreAlertTracker] = OrderedDict()
         self._alert_baseline_after_failure: set[ScoreAlertTracker] = set()
+        self._alerts_lock = Lock()
 
     def close(self) -> None:
         with self._details_lock:
             executor = self._detail_executor if self._owns_detail_executor else None
             self._owns_detail_executor = False
+            fetch_executor, self._fetch_executor = self._fetch_executor, None
+        if fetch_executor is not None:
+            fetch_executor.shutdown(wait=True, cancel_futures=True)
         if executor is not None:
             executor.shutdown(wait=True, cancel_futures=True)
         self._client_owner.close()
+
+    def _get_fetch_executor(self) -> Executor:
+        with self._details_lock:
+            if self._fetch_executor is None:
+                self._fetch_executor = ThreadPoolExecutor(
+                    max_workers=8,
+                    thread_name_prefix="fotmob-fetch",
+                )
+            return self._fetch_executor
+
+    def _ticker_alert_tracker(self, ticker_id: str) -> ScoreAlertTracker:
+        identifier = str(ticker_id).strip()
+        with self._alerts_lock:
+            tracker = self._score_alerts_by_ticker.get(identifier)
+            if tracker is None:
+                tracker = ScoreAlertTracker()
+                self._score_alerts_by_ticker[identifier] = tracker
+                while len(self._score_alerts_by_ticker) > 512:
+                    _, evicted = self._score_alerts_by_ticker.popitem(last=False)
+                    self._alert_baseline_after_failure.discard(evicted)
+            else:
+                self._score_alerts_by_ticker.move_to_end(identifier)
+            return tracker
 
     def fetch(self, settings: DisplaySettings) -> ProviderResult:
         """Fetch current scoreboard events from each configured active league."""
@@ -142,8 +171,7 @@ class FotMobSoccerProvider:
     def fetch_for_ticker(self, ticker_id: str, settings: DisplaySettings) -> ProviderResult:
         """Fetch one ticker scoreboard with score memory isolated to that ticker."""
 
-        identifier = str(ticker_id).strip()
-        tracker = self._score_alerts_by_ticker.setdefault(identifier, ScoreAlertTracker())
+        tracker = self._ticker_alert_tracker(ticker_id)
         return self._fetch(settings, tracker, cache_source=True)
 
     def _fetch(
@@ -179,17 +207,19 @@ class FotMobSoccerProvider:
             {"kind": item.kind, "id": item.id, **dict(item.data)}
             for item in content
         ]
-        if source.errors:
-            self._alert_baseline_after_failure.add(score_alerts)
-        elif score_alerts in self._alert_baseline_after_failure:
-            score_alerts.prime(score_games)
-            self._alert_baseline_after_failure.discard(score_alerts)
-        else:
-            score_alerts.ingest(score_games)
-        alerts = alerts_for_settings(
-            score_alerts.recent(
+        with self._alerts_lock:
+            if source.errors:
+                self._alert_baseline_after_failure.add(score_alerts)
+            elif score_alerts in self._alert_baseline_after_failure:
+                score_alerts.prime(score_games)
+                self._alert_baseline_after_failure.discard(score_alerts)
+            else:
+                score_alerts.ingest(score_games)
+            recent_alerts = score_alerts.recent(
                 delay=settings.live_delay_seconds if settings.live_delay_mode else 0.0
-            ),
+            )
+        alerts = alerts_for_settings(
+            recent_alerts,
             settings,
         )
         health = ProviderHealth(
@@ -222,8 +252,8 @@ class FotMobSoccerProvider:
         records: list[tuple[str, Mapping[str, Any]]] = []
         errors: list[str] = []
         successes = 0
-        workers = min(8, len(dates))
-        with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="fotmob-matches") as pool:
+        if dates:
+            pool = self._get_fetch_executor()
             futures = {
                 day: pool.submit(self._read_matches, day, active, cache_source=cache_source)
                 for day in dates
@@ -272,23 +302,20 @@ class FotMobSoccerProvider:
         ][:_MAX_COLOR_DETAIL_MATCHES]
         if not targets:
             return {}
-        with ThreadPoolExecutor(
-            max_workers=min(8, len(targets)),
-            thread_name_prefix="fotmob-colors",
-        ) as pool:
-            futures = {
-                pool.submit(self._details_for, match): str(match.get("id") or "").strip()
-                for match in targets
-            }
-            details: dict[str, Mapping[str, Any]] = {}
-            for future, match_id in futures.items():
-                try:
-                    detail = future.result()
-                except Exception:
-                    continue
-                if isinstance(detail, Mapping) and match_id:
-                    details[match_id] = detail
-            return details
+        pool = self._get_fetch_executor()
+        futures = {
+            pool.submit(self._details_for, match): str(match.get("id") or "").strip()
+            for match in targets
+        }
+        details: dict[str, Mapping[str, Any]] = {}
+        for future, match_id in futures.items():
+            try:
+                detail = future.result()
+            except Exception:
+                continue
+            if isinstance(detail, Mapping) and match_id:
+                details[match_id] = detail
+        return details
 
     def _read_matches(
         self, day, active: Mapping[str, int], *, cache_source: bool
@@ -422,6 +449,9 @@ class FotMobSoccerProvider:
         completed = self._monotonic()
         with self._details_lock:
             self._details[match_id] = _DetailCacheEntry(completed, state, detail)
+            self._details.move_to_end(match_id)
+            while len(self._details) > 1024:
+                self._details.popitem(last=False)
         return detail
 
 

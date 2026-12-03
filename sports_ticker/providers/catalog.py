@@ -25,6 +25,7 @@ _MODE_SYMBOLS = {
     "stock": "chart.line.uptrend.xyaxis",
     "music": "music.note",
     "flights": "airplane.arrival",
+    "airports": "airplane.departure",
     "weather": "cloud.sun.fill",
     "clock": "clock.fill",
 }

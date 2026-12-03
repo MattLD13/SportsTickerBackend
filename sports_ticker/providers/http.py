@@ -7,12 +7,49 @@ import math
 from collections.abc import Callable
 from threading import Lock
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from urllib3 import PoolManager
 from urllib3.exceptions import HTTPError
 from urllib3.util import Retry, Timeout
 
 from sports_ticker.tls import verified_https_context
+
+
+_DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "token",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "password",
+    "access_token",
+    "refresh_token",
+})
+
+
+def _redact_url(url: str) -> str:
+    """Mask secret query parameters and credentials before placing a URL in error text."""
+
+    text = str(url).strip()
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return "[invalid-url]"
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[-1]
+    query = parts.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        redacted = [
+            (key, "REDACTED" if key.strip().lower() in _SENSITIVE_QUERY_KEYS else value)
+            for key, value in pairs
+        ]
+        query = urlencode(redacted)
+    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
 
 
 class JsonHttpError(RuntimeError):
@@ -54,8 +91,16 @@ class TextHttpClient(Protocol):
 class _PooledHttpClient:
     """Reuse verified connections across concurrent provider reads without automatic request retries."""
 
-    def __init__(self, *, user_agent: str = "SportsTickerBackend/8") -> None:
+    def __init__(
+        self,
+        *,
+        user_agent: str = "SportsTickerBackend/8",
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+    ) -> None:
+        if int(max_response_bytes) < 1:
+            raise ValueError("max_response_bytes must be at least 1")
         self._user_agent = str(user_agent).strip() or "SportsTickerBackend/8"
+        self._max_response_bytes = int(max_response_bytes)
         self._pool = PoolManager(
             num_pools=16, maxsize=8,
             ssl_context=verified_https_context(),
@@ -76,21 +121,41 @@ class _PooledHttpClient:
         request_timeout = float(timeout)
         if not math.isfinite(request_timeout) or request_timeout <= 0:
             raise ValueError("timeout must be a finite positive number")
+        safe_target = _redact_url(target)
+        response = None
+        completed = False
         try:
             response = self._pool.request(
                 "GET", target,
                 headers={"Accept": accept, "User-Agent": self._user_agent},
                 timeout=Timeout(connect=request_timeout, read=request_timeout),
-                preload_content=True,
+                preload_content=False,
             )
+            if not 200 <= response.status < 300:
+                raise JsonHttpError(f"HTTP {response.status} for {safe_target}: {response.reason}")
+            raw = bytearray()
+            while True:
+                chunk = response.read(_READ_CHUNK_BYTES, decode_content=True)
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                if len(raw) > self._max_response_bytes:
+                    raise JsonHttpError(
+                        f"response for {safe_target} exceeded {self._max_response_bytes} bytes"
+                    )
+            completed = True
         except (HTTPError, OSError) as error:
-            raise JsonHttpError(f"request failed for {target}: {error}") from error
-        if not 200 <= response.status < 300:
-            raise JsonHttpError(f"HTTP {response.status} for {target}: {response.reason}")
+            raise JsonHttpError(f"request failed for {safe_target}: {error}") from error
+        finally:
+            if response is not None:
+                if completed:
+                    response.release_conn()
+                else:
+                    response.close()
         try:
-            return response.data.decode("utf-8")
+            return bytes(raw).decode("utf-8")
         except UnicodeDecodeError as error:
-            raise JsonHttpError(f"response was not UTF-8 for {target}") from error
+            raise JsonHttpError(f"response was not UTF-8 for {safe_target}") from error
 
 
 class PooledJsonHttpClient(_PooledHttpClient):
@@ -102,7 +167,7 @@ class PooledJsonHttpClient(_PooledHttpClient):
         try:
             return json.loads(text)
         except json.JSONDecodeError as error:
-            raise JsonHttpError(f"invalid JSON for {str(url).strip()} at line {error.lineno}, column {error.colno}") from error
+            raise JsonHttpError(f"invalid JSON for {_redact_url(str(url).strip())} at line {error.lineno}, column {error.colno}") from error
 
 
 class PooledTextHttpClient(_PooledHttpClient):

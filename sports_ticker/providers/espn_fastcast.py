@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import math
 import time
@@ -25,6 +26,16 @@ _RECEIVE_TIMEOUT = 5.0
 _STALE_SECONDS = 45.0
 _MAX_RECONNECT_WAIT = 30.0
 _USER_AGENT = "SportsTickerBackend/8"
+_ALLOWED_CHECKPOINT_DOMAINS = (
+    "espn.com",
+    "espncdn.com",
+    "go.com",
+    "bamgrid.com",
+    "disney.com",
+)
+_MAX_COMPRESSED_B64_BYTES = 4 * 1024 * 1024
+_MAX_INFLATED_BYTES = 8 * 1024 * 1024
+_MAX_HTTP_BYTES = 8 * 1024 * 1024
 
 
 class _FastcastSocket(Protocol):
@@ -686,13 +697,13 @@ def _fastcast_socket_url(discovery: Mapping[str, Any]) -> str:
     """Build one authenticated WebSocket URL from the discovery response."""
 
     host = str(discovery.get("ip") or discovery.get("host") or "").strip()
-    if not host:
-        raise ValueError("Fastcast discovery omitted host")
+    if not host or any(ch in host for ch in "/?#@\\") or any(ch.isspace() for ch in host):
+        raise ValueError("Fastcast discovery omitted or returned an invalid host")
     try:
         port = int(discovery.get("securePort") or discovery.get("port") or 0)
     except (TypeError, ValueError) as error:
         raise ValueError("Fastcast discovery returned an invalid port") from error
-    if port <= 0:
+    if not 1 <= port <= 65535:
         raise ValueError("Fastcast discovery omitted port")
     token = str(discovery.get("token") or "").strip()
     if not token:
@@ -711,7 +722,10 @@ def _read_json(url: str, *, timeout: float) -> Any:
         headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
     )
     with urlopen(request, timeout=timeout, context=verified_https_context()) as response:
-        return json.loads(response.read().decode("utf-8"))
+        raw = response.read(_MAX_HTTP_BYTES + 1)
+        if len(raw) > _MAX_HTTP_BYTES:
+            raise ValueError("Fastcast HTTP response exceeds size limit")
+        return json.loads(raw.decode("utf-8"))
 
 
 def _json_object(value: Any) -> Mapping[str, Any]:
@@ -775,6 +789,8 @@ def _inflate_base64(value: Any) -> str:
 
     if not isinstance(value, str):
         raise TypeError("compressed Fastcast payload must be text")
+    if len(value) > _MAX_COMPRESSED_B64_BYTES:
+        raise ValueError("compressed Fastcast payload exceeds size limit")
     encoded = value.encode("ascii")
     encoded += b"=" * (-len(encoded) % 4)
     try:
@@ -782,23 +798,56 @@ def _inflate_base64(value: Any) -> str:
     except (ValueError, UnicodeEncodeError) as error:
         raise ValueError("invalid compressed Fastcast payload") from error
     for window_bits in (zlib.MAX_WBITS, zlib.MAX_WBITS | 16, -zlib.MAX_WBITS):
+        decompressor = zlib.decompressobj(window_bits)
         try:
-            return zlib.decompress(raw, window_bits).decode("utf-8")
+            inflated = decompressor.decompress(raw, _MAX_INFLATED_BYTES)
+            if len(inflated) > _MAX_INFLATED_BYTES or decompressor.unconsumed_tail:
+                raise ValueError("compressed Fastcast payload exceeds size limit")
+            remainder = decompressor.flush(_MAX_INFLATED_BYTES - len(inflated) + 1)
+            if len(inflated) + len(remainder) > _MAX_INFLATED_BYTES:
+                raise ValueError("compressed Fastcast payload exceeds size limit")
+            return (inflated + remainder).decode("utf-8")
         except (zlib.error, UnicodeDecodeError):
             continue
     raise ValueError("invalid compressed Fastcast payload")
 
 
+def _is_allowed_checkpoint_url(url: str) -> bool:
+    """Require HTTPS and an allowlisted ESPN checkpoint domain without IP literals."""
+
+    try:
+        parsed = urlsplit(str(url).strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+        return False
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        return False
+    return any(
+        hostname == domain or hostname.endswith("." + domain)
+        for domain in _ALLOWED_CHECKPOINT_DOMAINS
+    )
+
+
 def _checkpoint_url(message: Mapping[str, Any], payload: Any) -> str | None:
-    """Read a checkpoint URL from one Fastcast control message."""
+    """Read a validated checkpoint URL from one Fastcast control message."""
 
     for source in (message, payload if isinstance(payload, Mapping) else {}):
         for key in ("edgeUrl", "checkpointUrl", "url"):
             value = str(source.get(key) or "").strip()
-            if value.startswith(("http://", "https://")):
+            if value and _is_allowed_checkpoint_url(value):
                 return value
-    if isinstance(payload, str) and payload.startswith(("http://", "https://")):
-        return payload
+    if isinstance(payload, str):
+        candidate = payload.strip()
+        if candidate and _is_allowed_checkpoint_url(candidate):
+            return candidate
     return None
 
 

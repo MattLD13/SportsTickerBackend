@@ -20,7 +20,11 @@ class AlkamelSnapshot:
 
     def __init__(self, socket_factory: Callable = open_timing_socket, *, timeout: float = 10):
         self.socket = socket_factory("wss://livetiming.alkamelsystems.com/websocket", timeout=timeout)
-        self.socket.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
+        try:
+            self.socket.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
+        except Exception:
+            self.socket.close()
+            raise
         self.documents: dict[str, dict[str, dict[str, Any]]] = {}
         self.serial = 0
         self.timeout = timeout

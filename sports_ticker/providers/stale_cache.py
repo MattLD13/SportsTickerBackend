@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import threading
+from collections import OrderedDict
 from collections.abc import Mapping
+from dataclasses import fields
+import threading
 from typing import Any
 
 from sports_ticker.domain import DisplaySettings
@@ -11,31 +13,48 @@ from sports_ticker.domain import DisplaySettings
 from .contracts import ProviderHealth, ProviderResult
 
 
-class SettingsResultCache:
-    """Keep the latest healthy result for each settings value and owner scope."""
+_SETTINGS_FIELDS = tuple(item.name for item in fields(DisplaySettings))
 
-    def __init__(self) -> None:
-        self._entries: list[tuple[str, DisplaySettings, ProviderResult]] = []
+
+def _settings_cache_key(settings: DisplaySettings) -> tuple[object, ...]:
+    """Return a hashable canonical key matching DisplaySettings equality."""
+
+    return tuple(
+        tuple(sorted(value.items())) if isinstance(value, Mapping) else value
+        for value in (getattr(settings, name) for name in _SETTINGS_FIELDS)
+    )
+
+
+class SettingsResultCache:
+    """Keep a bounded LRU cache of healthy results for each settings and owner scope."""
+
+    def __init__(self, *, max_entries: int = 256) -> None:
+        if int(max_entries) < 1:
+            raise ValueError("max_entries must be at least 1")
+        self._max_entries = int(max_entries)
+        self._entries: OrderedDict[tuple[str, tuple[object, ...]], tuple[DisplaySettings, ProviderResult]] = OrderedDict()
         self._lock = threading.RLock()
 
     def get(self, settings: DisplaySettings, *, scope: str = "") -> ProviderResult | None:
         """Return the result produced for this owner and exact settings."""
 
+        cache_key = (scope, _settings_cache_key(settings))
         with self._lock:
-            for cached_scope, cached_settings, result in self._entries:
-                if cached_scope == scope and cached_settings == settings:
-                    return result
-        return None
+            entry = self._entries.get(cache_key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(cache_key)
+            return entry[1]
 
     def set(self, settings: DisplaySettings, result: ProviderResult, *, scope: str = "") -> None:
         """Replace the result produced for this owner and exact settings."""
 
+        cache_key = (scope, _settings_cache_key(settings))
         with self._lock:
-            for index, (cached_scope, cached_settings, _) in enumerate(self._entries):
-                if cached_scope == scope and cached_settings == settings:
-                    self._entries[index] = (scope, settings, result)
-                    return
-            self._entries.append((scope, settings, result))
+            self._entries[cache_key] = (settings, result)
+            self._entries.move_to_end(cache_key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
 
     def stale_result(
         self, settings: DisplaySettings, error: object, *, provider: str,

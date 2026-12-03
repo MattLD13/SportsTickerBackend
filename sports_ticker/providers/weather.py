@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
 from math import isfinite
@@ -26,6 +27,9 @@ _NWS_PRODUCTS_URL = "https://api.weather.gov/products"
 _NWS_UVI_LIST_URL = f"{_NWS_PRODUCTS_URL}/types/UVI"
 _NWS_POINT_CACHE_SECONDS = 24 * 60 * 60
 _NWS_UVI_CACHE_SECONDS = 24 * 60 * 60
+_POINTS_CACHE_MAX = 512
+_NWS_UVI_CACHE_MAX = 16
+_NWS_OFFICE_CACHE_MAX = 256
 _GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 _POSTAL_CODE = re.compile(r"^\d{5}(?:-\d{4})?$")
 _NWS_OBSERVATION_MAX_AGE = timedelta(minutes=45)
@@ -306,11 +310,11 @@ class HybridWeatherProvider:
             timeout=self.timeout,
         )
         self._stale_cache = SettingsResultCache()
-        self._points_cache: dict[tuple[float, float], tuple[float, Mapping[str, Any]]] = {}
+        self._points_cache: OrderedDict[tuple[float, float], tuple[float, Mapping[str, Any]]] = OrderedDict()
         self._points_lock = threading.RLock()
-        self._nws_uvi_cache: dict[date, tuple[float, Mapping[str, int]]] = {}
+        self._nws_uvi_cache: OrderedDict[date, tuple[float, Mapping[str, int]]] = OrderedDict()
         self._nws_uvi_lock = threading.RLock()
-        self._nws_office_cache: dict[str, str] = {}
+        self._nws_office_cache: OrderedDict[str, str] = OrderedDict()
 
     def close(self) -> None:
         self._client_owner.close()
@@ -327,8 +331,13 @@ class HybridWeatherProvider:
         if result.health.healthy:
             self._stale_cache.set(settings, result)
             return result
-        stale = self._stale_cache.get(settings)
-        return stale if stale is not None else result
+        if self._stale_cache.get(settings) is not None:
+            return self._stale_cache.stale_result(
+                settings,
+                result.health.error or "weather request failed",
+                provider="weather",
+            )
+        return result
 
     def _fetch_nws(self, settings: DisplaySettings) -> ProviderResult:
         """Fetch NWS grid data and the nearest current observation."""
@@ -407,33 +416,39 @@ class HybridWeatherProvider:
         with self._nws_uvi_lock:
             cached = self._nws_uvi_cache.get(target_date)
             if cached is not None and now - cached[0] < _NWS_UVI_CACHE_SECONDS:
+                self._nws_uvi_cache.move_to_end(target_date)
                 return cached[1]
 
-            listing = self.client.get_json(
-                _NWS_UVI_LIST_URL,
-                timeout=self.timeout,
-            )
-            products = listing.get("@graph") if isinstance(listing, Mapping) else None
-            if not isinstance(products, Sequence) or isinstance(products, (str, bytes)):
-                raise ValueError("NWS UV product list is invalid")
-            values: Mapping[str, int] = {}
-            for product in products:
-                item = _mapping(product)
-                identifier = _text(item.get("@id")) or _text(item.get("id"))
-                if not identifier:
-                    continue
-                if not identifier.startswith("http"):
-                    identifier = f"{_NWS_PRODUCTS_URL}/{identifier}"
-                detail = self.client.get_json(identifier, timeout=self.timeout)
-                text = _text(detail.get("productText")) if isinstance(detail, Mapping) else ""
-                if _nws_uvi_valid_date(text) != target_date:
-                    continue
-                values = _nws_uvi_values(text)
-                break
-            if not values:
-                raise ValueError(f"NWS UV bulletin missing for {target_date.isoformat()}")
-            self._nws_uvi_cache[target_date] = (now, values)
-            return values
+        listing = self.client.get_json(
+            _NWS_UVI_LIST_URL,
+            timeout=self.timeout,
+        )
+        products = listing.get("@graph") if isinstance(listing, Mapping) else None
+        if not isinstance(products, Sequence) or isinstance(products, (str, bytes)):
+            raise ValueError("NWS UV product list is invalid")
+        values: Mapping[str, int] = {}
+        for product in products:
+            item = _mapping(product)
+            identifier = _text(item.get("@id")) or _text(item.get("id"))
+            if not identifier:
+                continue
+            if not identifier.startswith("http"):
+                identifier = f"{_NWS_PRODUCTS_URL}/{identifier}"
+            detail = self.client.get_json(identifier, timeout=self.timeout)
+            text = _text(detail.get("productText")) if isinstance(detail, Mapping) else ""
+            if _nws_uvi_valid_date(text) != target_date:
+                continue
+            values = _nws_uvi_values(text)
+            break
+        if not values:
+            raise ValueError(f"NWS UV bulletin missing for {target_date.isoformat()}")
+        completed = float(self._monotonic())
+        with self._nws_uvi_lock:
+            self._nws_uvi_cache[target_date] = (completed, values)
+            self._nws_uvi_cache.move_to_end(target_date)
+            while len(self._nws_uvi_cache) > _NWS_UVI_CACHE_MAX:
+                self._nws_uvi_cache.popitem(last=False)
+        return values
 
     def _nws_office_city(self, point: Mapping[str, Any]) -> str:
         """Return the representative UVI city from NWS forecast-office metadata."""
@@ -444,12 +459,17 @@ class HybridWeatherProvider:
         with self._nws_uvi_lock:
             cached = self._nws_office_cache.get(forecast_office)
             if cached is not None:
+                self._nws_office_cache.move_to_end(forecast_office)
                 return cached
-            detail = self.client.get_json(forecast_office, timeout=self.timeout)
-            name = _text(detail.get("name")) if isinstance(detail, Mapping) else ""
-            city = _normalize_uvi_city(name.split("/", 1)[0].split(",", 1)[0])
+        detail = self.client.get_json(forecast_office, timeout=self.timeout)
+        name = _text(detail.get("name")) if isinstance(detail, Mapping) else ""
+        city = _normalize_uvi_city(name.split("/", 1)[0].split(",", 1)[0])
+        with self._nws_uvi_lock:
             self._nws_office_cache[forecast_office] = city
-            return city
+            self._nws_office_cache.move_to_end(forecast_office)
+            while len(self._nws_office_cache) > _NWS_OFFICE_CACHE_MAX:
+                self._nws_office_cache.popitem(last=False)
+        return city
 
     def _nws_point(self, settings: DisplaySettings) -> Mapping[str, Any]:
         """Resolve one coordinate to an NWS forecast grid and cache its metadata."""
@@ -459,13 +479,17 @@ class HybridWeatherProvider:
         with self._points_lock:
             cached = self._points_cache.get(key)
             if cached is not None and now - cached[0] < _NWS_POINT_CACHE_SECONDS:
+                self._points_cache.move_to_end(key)
                 return cached[1]
         url = f"{_NWS_POINTS_URL}/{key[0]:.5f},{key[1]:.5f}"
         payload = self.client.get_json(url, timeout=self.timeout)
         if not isinstance(payload, Mapping):
             raise TypeError("NWS point response must be an object")
         with self._points_lock:
-            self._points_cache[key] = (now, payload)
+            self._points_cache[key] = (float(self._monotonic()), payload)
+            self._points_cache.move_to_end(key)
+            while len(self._points_cache) > _POINTS_CACHE_MAX:
+                self._points_cache.popitem(last=False)
         return payload
 
     def _nws_observation(self, stations_url: str) -> Mapping[str, Any]:

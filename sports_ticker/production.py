@@ -182,7 +182,7 @@ def _provider_settings_key(name: str):
     if name == "golf":
         return lambda settings: (settings.timezone, settings.active_sports.get("golf", True))
     if name == "racing":
-        return lambda settings: _sports_key(settings, ("f1", "indycar"))
+        return lambda settings: _sports_key(settings, ("f1", "indycar", "nascar", "wec", "imsa"))
     if name == "stock":
         return lambda settings: (settings.custom_stock_symbols,)
     if name == "weather":

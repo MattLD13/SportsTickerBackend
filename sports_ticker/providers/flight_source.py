@@ -5,6 +5,7 @@ import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from math import atan2, cos, isfinite, radians, sin, sqrt
+from threading import Lock
 from time import time
 from typing import Any, Callable
 from sports_ticker.domain import DisplaySettings
@@ -67,7 +68,27 @@ class FlightRadarSource:
 
     def __init__(self, api: object | None = None, *, clock: Callable[[], float] = time) -> None:
         self._api = api
+        self._owns_api = api is None
+        self._api_lock = Lock()
         self._clock = clock
+
+    def close(self) -> None:
+        """Close any FlightRadar24 API client owned by this source."""
+
+        with self._api_lock:
+            api = self._api if self._owns_api else None
+            self._api = None if self._owns_api else self._api
+        if api is None:
+            return
+        close = getattr(api, "close", None)
+        if callable(close):
+            close()
+            return
+        session = getattr(api, "_session", None)
+        if session is not None:
+            session_close = getattr(session, "close", None)
+            if callable(session_close):
+                session_close()
 
     def fetch(self, settings: DisplaySettings) -> Mapping[str, object]:
         api = self._client()
@@ -86,11 +107,13 @@ class FlightRadarSource:
         }
 
     def _client(self) -> object:
-        if self._api is None:
-            from FlightRadarAPI import FlightRadar24API
+        with self._api_lock:
+            if self._api is None:
+                from FlightRadarAPI import FlightRadar24API
 
-            self._api = FlightRadar24API()
-        return self._api
+                self._api = FlightRadar24API()
+                self._owns_api = True
+            return self._api
 
     def _tracked_flight(
         self,

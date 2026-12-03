@@ -95,6 +95,7 @@ class NhlTradeTrackerSource:
         self._clock = clock
         self._max_age_days = max(0, int(max_age_days))
         self._cache: tuple[float, tuple[ConfirmedTransaction, ...]] | None = None
+        self._failure_retry_at = float("-inf")
         self._lock = Lock()
 
     def close(self) -> None:
@@ -140,12 +141,21 @@ class NhlTradeTrackerSource:
             cached = self._cache
             if cached is not None and timestamp - cached[0] < self._cache_seconds:
                 return cached[1]
-            try:
-                html = self._client.get_text(_tracker_url(now), timeout=15.0)
-                records = _parse_tracker(html, now, self._team_name_map("nhl"))
-            except Exception:
-                records = ()
-            self._cache = (timestamp, records)
+            if timestamp < self._failure_retry_at:
+                return cached[1] if cached is not None else ()
+        try:
+            html = self._client.get_text(_tracker_url(now), timeout=15.0)
+            records = _parse_tracker(html, now, self._team_name_map("nhl"))
+        except Exception:
+            failed_at = self._clock()
+            backoff = min(15.0, self._cache_seconds)
+            with self._lock:
+                self._failure_retry_at = failed_at + backoff
+                return self._cache[1] if self._cache is not None else ()
+        completed_at = self._clock()
+        with self._lock:
+            self._cache = (completed_at, records)
+            self._failure_retry_at = float("-inf")
             return records
 
 

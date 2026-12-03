@@ -33,7 +33,8 @@ class NhlLiveSituationSource:
     ) -> None:
         self._client_owner = OwnedClient(client, PooledJsonHttpClient)
         self._client = self._client_owner.client
-        self._worker = BackgroundTask(self._client_owner.close)
+        self._pool: ThreadPoolExecutor | None = None
+        self._worker = BackgroundTask(self._cleanup)
         self._timeout = max(1.0, float(timeout))
         self._refresh_seconds = max(1.0, float(refresh_seconds))
         self._cache_seconds = max(self._refresh_seconds, float(cache_seconds))
@@ -44,9 +45,19 @@ class NhlLiveSituationSource:
         self._updated_at: float | None = None
         self._last_started = float("-inf")
         self._refreshing = False
+        self._closed = False
         self._lock = Lock()
 
+    def _cleanup(self) -> None:
+        with self._lock:
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+        self._client_owner.close()
+
     def close(self) -> None:
+        with self._lock:
+            self._closed = True
         self._worker.close()
 
     def snapshot(self) -> dict[tuple[str, str], dict[str, Any]]:
@@ -81,13 +92,21 @@ class NhlLiveSituationSource:
             now = self._monotonic()
             situations: dict[tuple[str, str], dict[str, Any]] = {}
             reads = []
-            for game_id, away, home, finished in games:
-                cached = self._finished_cache.get(game_id)
-                if finished and cached and now - cached[0] < 60.0:
-                    situations[(away, home)] = cached[1]
-                else:
-                    reads.append((game_id, away, home, finished))
-            with ThreadPoolExecutor(max_workers=min(8, max(1, len(games)))) as pool:
+            with self._lock:
+                if self._closed:
+                    return
+                for game_id, away, home, finished in games:
+                    cached = self._finished_cache.get(game_id)
+                    if finished and cached and now - cached[0] < 60.0:
+                        situations[(away, home)] = cached[1]
+                    else:
+                        reads.append((game_id, away, home, finished))
+                pool = None
+                if reads:
+                    if self._pool is None:
+                        self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="nhl-live-games")
+                    pool = self._pool
+            if pool is not None:
                 futures = {
                     pool.submit(
                         self._read_game_situation,
@@ -95,19 +114,20 @@ class NhlLiveSituationSource:
                     ): (game_id, away, home, finished)
                     for game_id, away, home, finished in reads
                 }
-            for future in as_completed(futures):
-                game_id, away, home, finished = futures[future]
-                try:
-                    situation = future.result()
-                except Exception:
-                    continue
-                if situation:
-                    situations[(away, home)] = situation
-                    if finished:
-                        self._finished_cache[game_id] = (self._monotonic(), situation)
+                for future in as_completed(futures):
+                    game_id, away, home, finished = futures[future]
+                    try:
+                        situation = future.result()
+                    except Exception:
+                        continue
+                    if situation:
+                        situations[(away, home)] = situation
+                        if finished:
+                            with self._lock:
+                                self._finished_cache[game_id] = (self._monotonic(), situation)
             game_ids = {game_id for game_id, _, _, _ in games}
-            self._finished_cache = {key: value for key, value in self._finished_cache.items() if key in game_ids}
             with self._lock:
+                self._finished_cache = {key: value for key, value in self._finished_cache.items() if key in game_ids}
                 self._cache = situations
                 self._updated_at = self._monotonic()
         except Exception:

@@ -164,6 +164,22 @@ class _LiveRefresh:
     fastcast_updated_at: float | None = None
 
 
+_SOURCE_CACHE_MAX = 128
+_LEAGUE_SCHEDULES_MAX = 256
+_MLB_SCHEDULE_CACHE_MAX = 64
+_MLB_EVENT_KEYS_MAX = 512
+_SCORE_ALERTS_BY_TICKER_MAX = 512
+
+
+def _lru_store(cache: OrderedDict[Any, Any], key: Any, value: Any, *, max_entries: int) -> None:
+    """Insert or update one cache entry and evict the oldest entries above capacity."""
+
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_entries:
+        cache.popitem(last=False)
+
+
 class _ScoreboardReadError(RuntimeError):
     """Identify whether one cached scoreboard error came from transport or schema parsing."""
 
@@ -205,10 +221,11 @@ class EspnScoreboardProvider:
         self._stale_cache = SettingsResultCache()
         self._display = SportsDisplayProjector()
         self._score_alerts = ScoreAlertTracker()
-        self._score_alerts_by_ticker: dict[str, ScoreAlertTracker] = {}
+        self._score_alerts_by_ticker: OrderedDict[str, ScoreAlertTracker] = OrderedDict()
+        self._alerts_lock = RLock()
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._monotonic = monotonic or time.monotonic
-        self._source_cache: dict[tuple[object, ...], tuple[float, _ScoreboardSource, dict[str, str]]] = {}
+        self._source_cache: OrderedDict[tuple[object, ...], tuple[float, _ScoreboardSource, dict[str, str]]] = OrderedDict()
         self._scoreboard_cache = SingleFlightCache(
             ttl=_SOURCE_CACHE_SECONDS, clock=self._monotonic
         )
@@ -223,11 +240,11 @@ class EspnScoreboardProvider:
         self._football_detail_items: dict[tuple[str, str], ContentItem] = {}
         self._football_scoreboard_plays: dict[tuple[str, str], dict[str, Any]] = {}
         self._closed = False
-        self._mlb_event_keys: dict[str, _MlbEventKey] = {}
-        self._mlb_schedule_cache: dict[
+        self._mlb_event_keys: OrderedDict[str, _MlbEventKey] = OrderedDict()
+        self._mlb_schedule_cache: OrderedDict[
             str, tuple[float, tuple[_MlbScheduleGame, ...]]
-        ] = {}
-        self._league_schedules: dict[tuple[str, str, date], _LeagueSchedule] = {}
+        ] = OrderedDict()
+        self._league_schedules: OrderedDict[tuple[str, str, date], _LeagueSchedule] = OrderedDict()
         self._rankings_cache: tuple[float, dict[str, dict[str, str]]] | None = None
         self._ncaa_school_index_cache: tuple[float, dict[str, str]] | None = None
         self._fastcast = fastcast
@@ -240,6 +257,22 @@ class EspnScoreboardProvider:
         self._projected_events: OrderedDict[tuple[str, str], tuple[object, object, ContentItem]] = OrderedDict()
         self._projection_contexts: dict[str, object] = {}
 
+    def _ticker_alert_tracker(self, ticker_id: str) -> ScoreAlertTracker:
+        identifier = str(ticker_id).strip()
+        with self._alerts_lock:
+            tracker = self._score_alerts_by_ticker.get(identifier)
+            if tracker is None:
+                tracker = ScoreAlertTracker()
+                _lru_store(
+                    self._score_alerts_by_ticker,
+                    identifier,
+                    tracker,
+                    max_entries=_SCORE_ALERTS_BY_TICKER_MAX,
+                )
+            else:
+                self._score_alerts_by_ticker.move_to_end(identifier)
+            return tracker
+
     def fetch(self, settings: DisplaySettings) -> ProviderResult:
         """Fetch current scoreboard events from each configured active league."""
 
@@ -248,14 +281,11 @@ class EspnScoreboardProvider:
     def fetch_for_ticker(self, ticker_id: str, settings: DisplaySettings) -> ProviderResult:
         """Fetch one ticker scoreboard with score memory isolated to that ticker."""
 
-        identifier = str(ticker_id).strip()
-        tracker = self._score_alerts_by_ticker.setdefault(identifier, ScoreAlertTracker())
-        return self._fetch(settings, tracker)
+        return self._fetch(settings, self._ticker_alert_tracker(ticker_id))
 
     def fetch_live_for_ticker(self, ticker_id: str, settings: DisplaySettings) -> ProviderResult:
         """Project retained source updates without starting HTTP reconciliation."""
-        tracker = self._score_alerts_by_ticker.setdefault(str(ticker_id).strip(), ScoreAlertTracker())
-        return self._fetch(settings, tracker, live_only=True)
+        return self._fetch(settings, self._ticker_alert_tracker(ticker_id), live_only=True)
 
     def fetch_batch_for_tickers(self, settings_by_ticker: Mapping[str, DisplaySettings], *, live_only: bool = False) -> dict[str, object]:
         """Prepare each source view once and keep alert state separate for every ticker."""
@@ -287,7 +317,7 @@ class EspnScoreboardProvider:
                 if isinstance(source, Exception):
                     results[ticker_id] = source
                     continue
-                tracker = self._score_alerts_by_ticker.setdefault(str(ticker_id).strip(), ScoreAlertTracker())
+                tracker = self._ticker_alert_tracker(ticker_id)
                 try:
                     results[ticker_id] = self._result_from_source(settings, tracker, source)
                 except Exception as error:
@@ -351,15 +381,26 @@ class EspnScoreboardProvider:
                 if league in self.scoreboard_urls and settings.active_sports.get(league, True)}
             if cached is not None and (live_only or 0 <= now - cached[0] < 5.0):
                 if versions == cached[2]:
+                    self._source_cache.move_to_end(source_key)
                     source = cached[1]
                 else:
                     source = self._read_source(settings, current, dates, live_only=True, batch=batch)
                     source = replace(source, errors=cached[1].errors, failed_sources=cached[1].failed_sources,
                                      invalid_sources=cached[1].invalid_sources)
-                    self._source_cache[source_key] = (cached[0], source, versions)
+                    _lru_store(
+                        self._source_cache,
+                        source_key,
+                        (cached[0], source, versions),
+                        max_entries=_SOURCE_CACHE_MAX,
+                    )
             else:
                 source = self._read_source(settings, current, dates)
-                self._source_cache[source_key] = (self._monotonic(), source, versions)
+                _lru_store(
+                    self._source_cache,
+                    source_key,
+                    (self._monotonic(), source, versions),
+                    max_entries=_SOURCE_CACHE_MAX,
+                )
         return source
 
     def _result_from_source(self, settings: DisplaySettings, score_alerts: ScoreAlertTracker,
@@ -379,14 +420,16 @@ class EspnScoreboardProvider:
             error="; ".join(source.errors) if source.errors else None,
         )
         alerts: tuple[Mapping[str, Any], ...] = ()
-        if health.healthy:
-            score_alerts.ingest(score_games)
-            alerts = alerts_for_settings(
-                score_alerts.recent(
+        with self._alerts_lock:
+            if health.healthy:
+                score_alerts.ingest(score_games)
+                recent_alerts = score_alerts.recent(
                     delay=settings.live_delay_seconds if settings.live_delay_mode else 0.0,
-                ),
-                settings,
-            )
+                )
+                alerts = alerts_for_settings(
+                    recent_alerts,
+                    settings,
+                )
         result = ProviderResult(
             content=items,
             alerts=alerts,
@@ -593,14 +636,18 @@ class EspnScoreboardProvider:
                         events,
                         settings.active_conferences,
                     )
-                    self._league_schedules[(settings.timezone, league, schedule_day)] = _LeagueSchedule(
-                        events=events,
-                        schedule_day=schedule_day,
-                        discovery_at=self._monotonic(),
+                    schedule_key = (settings.timezone, league, schedule_day)
+                    _lru_store(
+                        self._league_schedules,
+                        schedule_key,
+                        _LeagueSchedule(
+                            events=events,
+                            schedule_day=schedule_day,
+                            discovery_at=self._monotonic(),
+                        ),
+                        max_entries=_LEAGUE_SCHEDULES_MAX,
                     )
-                    discovery_ages[league] = self._league_schedules[
-                        (settings.timezone, league, schedule_day)
-                    ].discovery_at
+                    discovery_ages[league] = self._league_schedules[schedule_key].discovery_at
                     live_events = _unique_live_events(events_by_league[league], current)
                     for event in live_events:
                         event_id = str(event.get("id") or "").strip()
@@ -673,10 +720,15 @@ class EspnScoreboardProvider:
                     else event
                     for event in stored_events
                 )
-                self._league_schedules[(settings.timezone, league, schedule_day)] = _LeagueSchedule(
-                    events=stored_events,
-                    schedule_day=schedule_day,
-                    discovery_at=discovery_ages.get(league, self._monotonic()),
+                _lru_store(
+                    self._league_schedules,
+                    (settings.timezone, league, schedule_day),
+                    _LeagueSchedule(
+                        events=stored_events,
+                        schedule_day=schedule_day,
+                        discovery_at=discovery_ages.get(league, self._monotonic()),
+                    ),
+                    max_entries=_LEAGUE_SCHEDULES_MAX,
                 )
             if not live_only and _needs_ncaa_logo_lookup(active_leagues, events_by_league):
                 ncaa_logo_future = pool.submit(self._read_ncaa_school_index)
@@ -986,11 +1038,16 @@ class EspnScoreboardProvider:
                     game_date = date.fromisoformat(date_text[:10])
                 except ValueError:
                     continue
-                self._mlb_event_keys[event_id] = _MlbEventKey(
-                    away_abbr=away_abbr,
-                    home_abbr=home_abbr,
-                    event_date=game_date,
-                    event_start=_event_time(date_text),
+                _lru_store(
+                    self._mlb_event_keys,
+                    event_id,
+                    _MlbEventKey(
+                        away_abbr=away_abbr,
+                        home_abbr=home_abbr,
+                        event_date=game_date,
+                        event_start=_event_time(date_text),
+                    ),
+                    max_entries=_MLB_EVENT_KEYS_MAX,
                 )
 
     def _read_mlb_statsapi_event(self, event_id: str) -> Mapping[str, Any]:
@@ -1061,8 +1118,14 @@ class EspnScoreboardProvider:
                                     ),
                                 )
                             )
-                self._mlb_schedule_cache[schedule_key] = (now, tuple(games))
+                _lru_store(
+                    self._mlb_schedule_cache,
+                    schedule_key,
+                    (now, tuple(games)),
+                    max_entries=_MLB_SCHEDULE_CACHE_MAX,
+                )
             else:
+                self._mlb_schedule_cache.move_to_end(schedule_key)
                 games = cached[1]
             candidates.extend(
                 game
