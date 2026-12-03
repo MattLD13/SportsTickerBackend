@@ -20,7 +20,7 @@ from sports_ticker.tls import verified_https_context
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from sports_ticker.domain import DisplaySettings
+from sports_ticker.domain import DisplaySettings, TickerNotFoundError
 from sports_ticker.fleet import SpotifyConnection, SpotifyOAuthAttempt, TickerRepository
 
 
@@ -381,26 +381,37 @@ class SpotifyIntegrationService:
         if spotify_account_id:
             key = f"{group_id}:{spotify_account_id}"
             with self._account_poll_lock(key):
-                deleted = self._repository.delete_group_spotify_connection(group_id, spotify_account_id)
+                deleted_group = self._repository.delete_group_spotify_connection(group_id, spotify_account_id)
+                deleted_legacy = self._delete_legacy_connection(identifier, spotify_account_id)
                 self._clear_account_cache(key)
-            return deleted
+            self._evict_account_poll_lock(key)
+            return deleted_group or deleted_legacy
 
         connections = self._repository.list_group_spotify_connections(group_id, fallback_ticker_id=identifier)
-        deleted = self._repository.delete_group_spotify_connection(group_id)
-        for connection in connections:
-            key = _playback_window_key(connection)
+        deleted_group = self._repository.delete_group_spotify_connection(group_id)
+        deleted_legacy = self._delete_legacy_connection(identifier)
+        keys_to_evict = {f"{group_id}:{connection.spotify_account_id}" for connection in connections}
+        for key in keys_to_evict:
             with self._account_poll_lock(key):
                 self._clear_account_cache(key)
+            self._evict_account_poll_lock(key)
         with self._playback_lock:
             for key in tuple(self._playback_windows):
                 if key.startswith(f"{group_id}:"):
                     self._playback_windows.pop(key, None)
                     self._next_playback_poll_at.pop(key, None)
+                    self._playback_failures.pop(key, None)
         with self._access_token_lock:
             for key in tuple(self._access_tokens):
                 if key.startswith(f"{group_id}:"):
                     self._access_tokens.pop(key, None)
-        return deleted
+        return deleted_group or deleted_legacy
+
+    def _delete_legacy_connection(self, ticker_id: str, spotify_account_id: str | None = None) -> bool:
+        try:
+            return self._repository.delete_spotify_connection(ticker_id, spotify_account_id)
+        except TickerNotFoundError:
+            return False
 
     def set_priority(self, ticker_id: str, spotify_account_id: str | None) -> dict[str, object]:
         """Set the account that controls music selection for the controller group."""
@@ -419,46 +430,46 @@ class SpotifyIntegrationService:
             return _connection_record("reauthorization_required")
         preferred = next((item for item in connections if item.priority), None)
         if preferred is not None:
-            return self._playback_for_connection(preferred)
+            return self._playback_for_connection(group_id, preferred)
         fallback: Mapping[str, Any] | None = None
         for connection in connections:
             if connection.status != "connected":
                 continue
-            record = self._playback_for_connection(connection)
+            record = self._playback_for_connection(group_id, connection)
             if bool(record.get("is_playing")):
                 return record
             if fallback is None:
                 fallback = record
         return fallback or _connection_record("reauthorization_required")
 
-    def _playback_for_connection(self, connection: SpotifyConnection) -> Mapping[str, Any]:
+    def _playback_for_connection(self, group_id: str, connection: SpotifyConnection) -> Mapping[str, Any]:
         """Fetch one account safely and preserve its distinct artwork window."""
 
         if connection.status != "connected":
             return _connection_record("reauthorization_required", connection)
-        window_key = _playback_window_key(connection)
-        with self._account_poll_lock(window_key):
-            return self._read_playback_for_connection(connection, window_key)
+        account_key = f"{group_id}:{connection.spotify_account_id}"
+        with self._account_poll_lock(account_key):
+            return self._read_playback_for_connection(group_id, connection, account_key)
 
     def _read_playback_for_connection(
         self,
+        group_id: str,
         connection: SpotifyConnection,
-        window_key: str,
+        account_key: str,
     ) -> Mapping[str, Any]:
         """Fetch playback while the account's single-flight lock is held."""
 
         self._raise_if_api_cooling_down()
         now = float(self._clock())
         with self._playback_lock:
-            if now < self._next_playback_poll_at.get(window_key, 0.0):
-                failure = self._playback_failures.get(window_key)
+            if now < self._next_playback_poll_at.get(account_key, 0.0):
+                failure = self._playback_failures.get(account_key)
                 if failure is not None:
                     raise failure
-                window = self._playback_windows.get(window_key)
+                window = self._playback_windows.get(account_key)
                 if window is not None and window.last_record is not None:
                     return dict(window.last_record)
         try:
-            group_id = connection.ticker_id if connection.ticker_id.startswith("cg_") else self._group_id(connection.ticker_id)
             refresh_token = self._decrypt(connection.refresh_token_ciphertext)
             access_token, next_refresh = self._access_token(group_id, connection, refresh_token)
             if next_refresh != refresh_token:
@@ -479,34 +490,34 @@ class SpotifyIntegrationService:
             playback = self._http.get_playback(access_token)
             with self._playback_lock:
                 self._rate_limit_backoff_seconds = SPOTIFY_RATE_LIMIT_INITIAL_BACKOFF_SECONDS
-            record = self._windowed_playback(connection, playback, access_token)
+            record = self._windowed_playback(group_id, connection, playback, access_token)
             record["fetch_ts"] = float(self._clock())
             record["spotify_account_id"] = connection.spotify_account_id
             record["connection_name"] = connection.display_name
             record["priority"] = connection.priority
             cadence = _playback_refresh_seconds(playback)
             with self._playback_lock:
-                self._playback_failures.pop(window_key, None)
-                self._next_playback_poll_at[window_key] = float(self._clock()) + cadence
+                self._playback_failures.pop(account_key, None)
+                self._next_playback_poll_at[account_key] = float(self._clock()) + cadence
             return record
         except SpotifyIntegrationError as error:
             self._remember_api_cooldown(error)
             if error.status_code != 429:
                 with self._playback_lock:
-                    self._playback_failures[window_key] = SpotifyIntegrationError(
+                    self._playback_failures[account_key] = SpotifyIntegrationError(
                         str(error), status_code=error.status_code, retry_after=error.retry_after
                     )
-                    self._next_playback_poll_at[window_key] = (
+                    self._next_playback_poll_at[account_key] = (
                         float(self._clock()) + SPOTIFY_ERROR_REFRESH_SECONDS
                     )
             if error.status_code == 401:
-                self._evict_access_token(window_key)
+                self._evict_access_token(account_key)
             if "invalid_grant" in str(error).lower():
-                self._mark_reauthorization(connection)
+                self._mark_reauthorization(group_id, connection)
                 return _connection_record("reauthorization_required", connection)
             raise
         except InvalidToken as error:
-            self._mark_reauthorization(connection)
+            self._mark_reauthorization(group_id, connection)
             raise SpotifyIntegrationError("Spotify stored authorization is invalid") from error
 
     def _access_token(
@@ -524,17 +535,18 @@ class SpotifyIntegrationService:
             if cached is not None and now < cached[1]:
                 return cached[0], refresh_token
 
-            tokens = self._http.refresh_access_token(refresh_token, self._config)
-            access_token = _required_text(tokens, "access_token")
-            next_refresh = str(tokens.get("refresh_token") or refresh_token).strip()
-            try:
-                lifetime = float(tokens.get("expires_in", 3600))
-            except (TypeError, ValueError):
-                lifetime = 3600.0
-            lifetime = max(0.0, lifetime - 60.0)
-            if lifetime > 0:
+        tokens = self._http.refresh_access_token(refresh_token, self._config)
+        access_token = _required_text(tokens, "access_token")
+        next_refresh = str(tokens.get("refresh_token") or refresh_token).strip()
+        try:
+            lifetime = float(tokens.get("expires_in", 3600))
+        except (TypeError, ValueError):
+            lifetime = 3600.0
+        lifetime = max(0.0, lifetime - 60.0)
+        if lifetime > 0:
+            with self._access_token_lock:
                 self._access_tokens[key] = (access_token, now + lifetime)
-            return access_token, next_refresh
+        return access_token, next_refresh
 
     def _raise_if_api_cooling_down(self) -> None:
         now = float(self._clock())
@@ -552,6 +564,14 @@ class SpotifyIntegrationService:
 
         with self._account_poll_locks_lock:
             return self._account_poll_locks.setdefault(account_key, Lock())
+
+    def _evict_account_poll_lock(self, account_key: str) -> None:
+        """Remove an idle per-account poll lock after disconnect."""
+
+        with self._account_poll_locks_lock:
+            lock = self._account_poll_locks.get(account_key)
+            if lock is not None and not lock.locked():
+                self._account_poll_locks.pop(account_key, None)
 
     def _clear_account_cache(self, account_key: str) -> None:
         """Remove one account's access token, playback window, and cadence."""
@@ -585,9 +605,8 @@ class SpotifyIntegrationService:
             until = float(self._clock()) + retry_after
             self._api_cooldown_until = max(self._api_cooldown_until, until)
 
-    def _mark_reauthorization(self, connection: SpotifyConnection) -> None:
+    def _mark_reauthorization(self, group_id: str, connection: SpotifyConnection) -> None:
         now = float(self._clock())
-        group_id = self._group_id(connection.ticker_id)
         self._clear_account_cache(f"{group_id}:{connection.spotify_account_id}")
         self._repository.save_group_spotify_connection(
             group_id,
@@ -606,6 +625,7 @@ class SpotifyIntegrationService:
 
     def _windowed_playback(
         self,
+        group_id: str,
         connection: SpotifyConnection,
         playback: Mapping[str, Any] | None,
         access_token: str,
@@ -614,7 +634,7 @@ class SpotifyIntegrationService:
 
         item = playback.get("item") if isinstance(playback, Mapping) else None
         current_track = _extract_track(item) if isinstance(item, Mapping) else None
-        key = _playback_window_key(connection)
+        key = f"{group_id}:{connection.spotify_account_id}"
 
         with self._playback_lock:
             cached = self._playback_windows.get(key)
@@ -626,6 +646,7 @@ class SpotifyIntegrationService:
                     return record
                 record["is_playing"] = False
                 record["status"] = "paused"
+                record["playback_state"] = "paused"
                 with self._playback_lock:
                     self._playback_windows[key] = _PlaybackWindow(
                         current_track=cached.current_track,
@@ -701,11 +722,9 @@ class SpotifyIntegrationService:
         return self._cipher.decrypt(str(value).encode("ascii")).decode("utf-8")
 
     def _group_id(self, ticker_id: str) -> str:
-        """Resolve one ticker to its shared controller group or a legacy private scope."""
+        """Resolve one ticker to its shared controller group or a ticker-scoped key."""
 
         identifier = _ticker_id(ticker_id)
-        if identifier.startswith("cg_") or identifier.startswith("ticker:"):
-            return identifier
         return self._repository.controller_group_id_for_ticker(identifier) or f"ticker:{identifier}"
 
 
@@ -798,6 +817,7 @@ def _build_playback_record(
         "type": "music",
         "sport": "music",
         "status": "playing" if is_playing else "paused",
+        "playback_state": "playing" if is_playing else "paused",
         "is_playing": is_playing,
         "name": current.name,
         "artist": current.artist,
@@ -831,6 +851,7 @@ def _idle_record() -> dict[str, Any]:
         "type": "music",
         "sport": "music",
         "status": "idle",
+        "playback_state": "idle",
         "is_playing": False,
         "name": "No active Spotify playback",
         "artist": "",
@@ -875,6 +896,7 @@ def _connection_record(
         "type": "music",
         "sport": "music",
         "status": status,
+        "playback_state": "reauthorization_required" if status == "reauthorization_required" else "unavailable",
         "is_playing": False,
         "name": "Connect Spotify" if status == "reauthorization_required" else "Spotify unavailable",
         "artist": "Open the ticker app to connect Spotify",
@@ -917,15 +939,6 @@ def _connection_status_value(connection: SpotifyConnection) -> dict[str, object]
         "scopes": list(connection.scopes),
         "updated_at": connection.updated_at,
     }
-
-
-def _playback_window_key(connection: SpotifyConnection) -> str:
-    """Return an artwork window key isolated by ticker and Spotify account."""
-
-    scope = connection.ticker_id
-    if not scope.startswith(("cg_", "ticker:")):
-        scope = f"ticker:{scope}"
-    return f"{scope}:{connection.spotify_account_id}"
 
 
 def _required_text(value: Mapping[str, Any], key: str, *, fallback: str | None = None) -> str:

@@ -718,3 +718,139 @@ def test_spotify_shared_group_poll_uses_single_flight(tmp_path) -> None:
     finally:
         http.release_first.set()
         repository.close()
+
+
+def test_spotify_prefix_spoofing_blocked_and_legacy_disconnect_cleans_locks(tmp_path) -> None:
+    """Block cg_ ticker-ID spoofing, disconnect legacy connections, and evict poll locks."""
+
+    http = FakeSpotifyHttp()
+    service, repository = _setup_service(tmp_path, http, group_id="cg_victim")
+    try:
+        repository.create_ticker("cg_victim", pairing=PairingState(paired=False))
+        assert service.status("cg_victim")["connected"] is False
+        assert service.disconnect("cg_victim") is False
+        assert repository.list_group_spotify_connections("cg_victim")
+
+        repository.create_ticker("legacy-1", pairing=PairingState(paired=False))
+        cipher = Fernet(service._config.encryption_key.encode("ascii"))
+        repository.save_spotify_connection(
+            SpotifyConnection(
+                ticker_id="legacy-1",
+                spotify_account_id="acct-legacy-1",
+                display_name="Legacy One",
+                scopes=("user-read-playback-state",),
+                refresh_token_ciphertext=cipher.encrypt(b"refresh-legacy-1").decode("ascii"),
+            )
+        )
+        repository.save_spotify_connection(
+            SpotifyConnection(
+                ticker_id="legacy-1",
+                spotify_account_id="acct-legacy-2",
+                display_name="Legacy Two",
+                scopes=("user-read-playback-state",),
+                refresh_token_ciphertext=cipher.encrypt(b"refresh-legacy-2").decode("ascii"),
+            )
+        )
+        http.playback_response = {
+            "is_playing": True,
+            "progress_ms": 1000,
+            "item": _sample_track("leg", "Song", "Artist", "Album", "https://img.spotify.com/leg.jpg"),
+        }
+        assert service.playback("legacy-1")["playback_state"] == "playing"
+        assert "ticker:legacy-1:acct-legacy-1" in service._account_poll_locks
+
+        assert service.disconnect("legacy-1", "acct-legacy-1") is True
+        assert "ticker:legacy-1:acct-legacy-1" not in service._account_poll_locks
+        assert [c.spotify_account_id for c in repository.list_spotify_connections("legacy-1")] == ["acct-legacy-2"]
+
+        assert service.disconnect("legacy-1") is True
+        assert repository.list_spotify_connections("legacy-1") == ()
+        assert not any(k.startswith("ticker:legacy-1:") for k in service._account_poll_locks)
+    finally:
+        repository.close()
+
+
+def test_spotify_token_refresh_does_not_block_unrelated_accounts(tmp_path) -> None:
+    """Release _access_token_lock during HTTP refresh so other accounts keep refreshing concurrently."""
+
+    class ConcurrentRefreshHttp(FakeSpotifyHttp):
+        def __init__(self) -> None:
+            super().__init__()
+            self.first_refresh_started = Event()
+            self.second_refresh_finished = Event()
+
+        def refresh_access_token(self, refresh_token: str, config: SpotifyConfig) -> Mapping[str, Any]:
+            if refresh_token == "refresh-a":
+                self.first_refresh_started.set()
+                assert self.second_refresh_finished.wait(timeout=3.0)
+                return {"access_token": "tok-a", "refresh_token": "refresh-a", "expires_in": 3600}
+            result = {"access_token": "tok-b", "refresh_token": "refresh-b", "expires_in": 3600}
+            self.second_refresh_finished.set()
+            return result
+
+    http = ConcurrentRefreshHttp()
+    key = Fernet.generate_key().decode("ascii")
+    cipher = Fernet(key.encode("ascii"))
+    config = SpotifyConfig(
+        client_id="test_client",
+        callback_uri="https://localhost/callback",
+        app_return_uri="https://localhost/app",
+        encryption_key=key,
+    )
+    repository = TickerRepository(tmp_path / "spotify_concurrent.sqlite3")
+    try:
+        repository.create_ticker("t-a", pairing=PairingState(paired=False))
+        repository.create_ticker("t-b", pairing=PairingState(paired=False))
+        repository.save_group_spotify_connection(
+            "ticker:t-a",
+            SpotifyConnection(
+                ticker_id="ticker:t-a",
+                spotify_account_id="acct-a",
+                display_name="A",
+                scopes=("user-read-playback-state",),
+                refresh_token_ciphertext=cipher.encrypt(b"refresh-a").decode("ascii"),
+                priority=True,
+            ),
+        )
+        repository.save_group_spotify_connection(
+            "ticker:t-b",
+            SpotifyConnection(
+                ticker_id="ticker:t-b",
+                spotify_account_id="acct-b",
+                display_name="B",
+                scopes=("user-read-playback-state",),
+                refresh_token_ciphertext=cipher.encrypt(b"refresh-b").decode("ascii"),
+                priority=True,
+            ),
+        )
+        service = SpotifyIntegrationService(repository, config, http=http)
+        http.playback_response = {
+            "is_playing": False,
+            "progress_ms": 0,
+            "item": _sample_track("t1", "Paused Song", "Artist", "Album", "https://img.spotify.com/p.jpg"),
+        }
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            fut_a = executor.submit(service.playback, "t-a")
+            assert http.first_refresh_started.wait(timeout=3.0)
+            fut_b = executor.submit(service.playback, "t-b")
+            assert fut_b.result(timeout=3.0)["playback_state"] == "paused"
+            assert fut_a.result(timeout=3.0)["playback_state"] == "paused"
+    finally:
+        http.second_refresh_finished.set()
+        repository.close()
+
+
+def test_spotify_records_include_explicit_playback_state(tmp_path) -> None:
+    """Expose explicit playback_state across idle, paused, playing, and reauth records."""
+
+    http = FakeSpotifyHttp()
+    now = [1000.0]
+    service, repository = _setup_service(tmp_path, http, clock=lambda: now[0])
+    try:
+        repository.create_ticker("ticker-1", pairing=PairingState(paired=False))
+        http.playback_response = None
+        assert service.playback("ticker-1")["playback_state"] == "idle"
+        now[0] += 10.0
+        assert service.playback("unconnected")["playback_state"] == "reauthorization_required"
+    finally:
+        repository.close()
