@@ -13,8 +13,9 @@ from math import isfinite
 from threading import Lock
 from typing import Any
 
-from sports_ticker.domain import DisplaySettings, TickerSnapshot
-from sports_ticker.fleet import DeviceMetadata, TickerProfile, TickerRecord, TickerRepository
+from sports_ticker.domain import DisplaySettings, TickerNotFoundError, TickerSnapshot
+from sports_ticker.fleet import TickerProfile, TickerRecord, TickerRepository
+from sports_ticker.fleet.repository import _UNSET
 from sports_ticker.providers import ProviderHealth
 from sports_ticker.projections import project_data_v2, select_display_content
 from sports_ticker.projections.device_data import project_device_data, compact_mini_data
@@ -152,7 +153,7 @@ class BackendApplication:
                     raise
                 current = self.repository.get_ticker(identifier)
         if current is None:
-            raise KeyError(identifier)
+            raise TickerNotFoundError(identifier)
 
         if credential_hash is not None and not self.repository.authorize_device_hash(identifier, credential_hash):
             raise PermissionError("device authorization is invalid")
@@ -168,7 +169,7 @@ class BackendApplication:
         with self._pairing_refresh_lock:
             current = self.repository.get_ticker(identifier)
             if current is None:
-                raise KeyError(identifier)
+                raise TickerNotFoundError(identifier)
             pairing = current.pairing
             requested_pairing_code = str(pairing_code or "").strip()
             response_pairing_code = None
@@ -184,7 +185,7 @@ class BackendApplication:
                     )
                     current = self.repository.get_ticker(identifier)
                     if current is None:
-                        raise KeyError(identifier)
+                        raise TickerNotFoundError(identifier)
                     response_pairing_code = requested_pairing_code
                 else:
                     response_pairing_code = current_code
@@ -196,7 +197,7 @@ class BackendApplication:
                     response_pairing_code = self.issue_pairing_code(identifier)
                     current = self.repository.get_ticker(identifier)
                     if current is None:
-                        raise KeyError(identifier)
+                        raise TickerNotFoundError(identifier)
             return current, response_pairing_code
 
     def _ensure_display_snapshot(self, ticker: TickerRecord) -> None:
@@ -326,40 +327,51 @@ class BackendApplication:
         self._register_scheduler_ticker(ticker.ticker_id)
         return ticker
 
-    def update_ticker(self, ticker_id: str, **changes: object) -> TickerRecord:
+    def update_ticker(
+        self,
+        ticker_id: str,
+        *,
+        name: str | object = _UNSET,
+        display_settings: DisplaySettings | Mapping[str, Any] | object = _UNSET,
+        schedule_override: bool | None = None,
+    ) -> TickerRecord:
         """Apply one validated partial ticker update."""
 
-        schedule_override = changes.pop("schedule_override", None)
         if schedule_override is not None and not isinstance(schedule_override, bool):
             raise TypeError("schedule_override must be a boolean")
-        changes = self._resolve_weather_location(changes)
-        ticker = self.repository.update_ticker(ticker_id, **changes)
+        resolved_settings = self._resolve_weather_location(display_settings)
+        ticker = self.repository.update_ticker_settings(
+            ticker_id,
+            name=name,
+            display_settings=resolved_settings,
+        )
         if schedule_override is not None:
             self.schedule_service.set_schedule_override(
                 ticker.ticker_id,
                 schedule_override,
                 settings=ticker.display_settings,
             )
-        return self.repository.get_ticker(ticker.ticker_id)  # type: ignore[return-value]
+            return self.repository.get_ticker(ticker.ticker_id)  # type: ignore[return-value]
+        return ticker
 
-    def _resolve_weather_location(self, changes: Mapping[str, object]) -> dict[str, object]:
+    def _resolve_weather_location(
+        self,
+        settings: DisplaySettings | Mapping[str, Any] | object,
+    ) -> DisplaySettings | Mapping[str, Any] | object:
         """Canonicalize a ZIP code before the repository stores weather settings."""
 
         resolver = self.weather_location_resolver
-        settings = changes.get("display_settings")
         if resolver is None or not isinstance(settings, Mapping):
-            return dict(changes)
+            return settings
         try:
             location = resolver(str(settings.get("weather_city", "")))
         except Exception:
-            return dict(changes)
+            return settings
         if not isinstance(location, Mapping):
-            return dict(changes)
+            return settings
         updated = dict(settings)
         updated.update(location)
-        resolved = dict(changes)
-        resolved["display_settings"] = updated
-        return resolved
+        return updated
 
     def delete_ticker(self, ticker_id: str) -> bool:
         """Delete one configured ticker."""
@@ -381,7 +393,7 @@ class BackendApplication:
 
         ticker = self.repository.get_ticker(ticker_id)
         if ticker is None:
-            raise KeyError(f"ticker not found: {ticker_id}")
+            raise TickerNotFoundError(ticker_id)
         return self._effective_settings_for_ticker(ticker)
 
     def schedule_document(self, ticker_id: str) -> dict[str, object]:
@@ -389,7 +401,7 @@ class BackendApplication:
 
         ticker = self.repository.get_ticker(ticker_id)
         if ticker is None:
-            raise KeyError(f"ticker not found: {ticker_id}")
+            raise TickerNotFoundError(ticker_id)
         return self.schedule_service.document(
             ticker.ticker_id,
             ticker.display_settings,
@@ -401,7 +413,7 @@ class BackendApplication:
 
         ticker = self.repository.get_ticker(ticker_id)
         if ticker is None:
-            raise KeyError(f"ticker not found: {ticker_id}")
+            raise TickerNotFoundError(ticker_id)
         return self.schedule_service.status(
             ticker.ticker_id,
             ticker.display_settings,
@@ -475,7 +487,7 @@ class BackendApplication:
         identifier = str(ticker_id).strip()
         snapshot = self.get_snapshot(identifier)
         if snapshot is None:
-            raise KeyError(f"ticker snapshot not found: {identifier}")
+            raise TickerNotFoundError(identifier)
         ticker, _ = self._device_pairing_record(identifier)
         effective_settings, schedule = self.schedule_service.resolve(
             identifier,
@@ -589,7 +601,7 @@ class BackendApplication:
 
         current = self.repository.get_ticker(ticker_id)
         if current is None:
-            raise KeyError(str(ticker_id).strip())
+            raise TickerNotFoundError(str(ticker_id).strip())
 
         raw_metadata = payload.get("metadata")
         if raw_metadata is None:
@@ -613,7 +625,7 @@ class BackendApplication:
         identifier = str(ticker_id).strip()
         current = self.repository.get_ticker(identifier)
         if current is None:
-            raise KeyError(identifier)
+            raise TickerNotFoundError(identifier)
         release = str(version).strip()
         if not release:
             raise ValueError("update version must not be empty")
@@ -623,33 +635,33 @@ class BackendApplication:
         """Persist one reboot command for the target controller."""
 
         identifier = str(ticker_id).strip()
-        current = self.repository.get_ticker(identifier)
-        if current is None:
-            raise KeyError(identifier)
-        metadata = self._queue_command_metadata(current, "reboot", {})
-        return self.repository.update_ticker(
-            identifier,
-            device=DeviceMetadata(last_seen_at=current.device.last_seen_at, metadata=metadata),
-        )
+
+        def _queue_reboot(current: TickerRecord, metadata: dict[str, Any]) -> bool:
+            next_metadata = self._queue_command_metadata(current, "reboot", {})
+            metadata.clear()
+            metadata.update(next_metadata)
+            return True
+
+        return self.repository.mutate_device_metadata(identifier, _queue_reboot)
 
     def acknowledge_reboot(self, ticker_id: str, command_id: str) -> bool:
         """Clear one matching reboot command before the controller restarts."""
 
         identifier = str(ticker_id).strip()
-        current = self.repository.get_ticker(identifier)
-        if current is None:
-            raise KeyError(identifier)
         received = str(command_id).strip()
-        metadata = dict(current.device.metadata)
-        command = self._find_command(metadata, "reboot", lambda payload: True, command_id=received)
-        if command is None:
-            return False
-        self._remove_command(metadata, received)
-        self.repository.update_ticker(
-            identifier,
-            device=DeviceMetadata(last_seen_at=current.device.last_seen_at, metadata=metadata),
-        )
-        return True
+        acknowledged = False
+
+        def _ack(_current: TickerRecord, metadata: dict[str, Any]) -> bool:
+            nonlocal acknowledged
+            command = self._find_command(metadata, "reboot", lambda payload: True, command_id=received)
+            if command is None:
+                return False
+            self._remove_command(metadata, received)
+            acknowledged = True
+            return True
+
+        self.repository.mutate_device_metadata(identifier, _ack)
+        return acknowledged
 
     def _queue_command_metadata(self, ticker: TickerRecord, command_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Append one durable command to device metadata and return the next metadata mapping."""

@@ -6,6 +6,7 @@ from sports_ticker.immutable import freeze as _freeze
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import math
 from types import MappingProxyType
 from typing import Any
 import re
@@ -161,22 +162,54 @@ class DisplaySettings:
         object.__setattr__(self, "sports_filter", sports_filter)
         object.__setattr__(self, "sports_presentation", sports_presentation)
         object.__setattr__(self, "pinned_content_id", pinned_content_id)
-        object.__setattr__(self, "brightness", float(self.brightness))
+        object.__setattr__(self, "brightness", _finite_float(self.brightness, "brightness", minimum=0.0, maximum=100.0))
         object.__setattr__(self, "inverted", bool(self.inverted))
         object.__setattr__(self, "timezone", str(self.timezone).strip())
         object.__setattr__(self, "weather_city", str(self.weather_city).strip())
-        object.__setattr__(self, "weather_lat", float(self.weather_lat))
-        object.__setattr__(self, "weather_lon", float(self.weather_lon))
+        object.__setattr__(self, "weather_lat", _finite_float(self.weather_lat, "weather_lat", minimum=-90.0, maximum=90.0))
+        object.__setattr__(self, "weather_lon", _finite_float(self.weather_lon, "weather_lon", minimum=-180.0, maximum=180.0))
         object.__setattr__(self, "airport_code_iata", str(self.airport_code_iata).strip().upper())
         object.__setattr__(self, "airport_code_icao", str(self.airport_code_icao).strip().upper())
         object.__setattr__(self, "airport_name", str(self.airport_name).strip())
         object.__setattr__(self, "track_flight_id", str(self.track_flight_id).strip())
         object.__setattr__(self, "track_guest_name", str(self.track_guest_name).strip())
         object.__setattr__(self, "live_delay_mode", bool(self.live_delay_mode))
-        object.__setattr__(self, "live_delay_seconds", float(self.live_delay_seconds))
+        object.__setattr__(
+            self,
+            "live_delay_seconds",
+            _finite_float(self.live_delay_seconds, "live_delay_seconds", minimum=0.0, maximum=180.0),
+        )
         object.__setattr__(self, "scroll_seamless", bool(self.scroll_seamless))
-        object.__setattr__(self, "scroll_speed", float(self.scroll_speed))
+        object.__setattr__(
+            self,
+            "scroll_speed",
+            _finite_float(self.scroll_speed, "scroll_speed", maximum=10.0, strictly_positive=True),
+        )
         object.__setattr__(self, "score_alerts", bool(self.score_alerts))
+
+
+def _finite_float(
+    value: Any,
+    name: str,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    """Validate one numeric setting as finite and within allowed bounds."""
+
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite")
+    if strictly_positive and result <= 0.0:
+        raise ValueError(f"{name} must be greater than zero")
+    if minimum is not None and result < minimum:
+        raise ValueError(f"{name} must be at least {minimum}")
+    if maximum is not None and result > maximum:
+        raise ValueError(f"{name} must be at most {maximum}")
+    return result
 
 __all__ = [
     "CONTENT_FAMILIES",

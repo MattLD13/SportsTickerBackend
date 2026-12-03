@@ -16,12 +16,19 @@ from backend_ops.incidents import redact
 
 from sports_ticker.fleet.device_credentials import device_token_hash
 from sports_ticker.application.composition import BackendApplication
-from sports_ticker.domain import DisplaySettings
+from sports_ticker.domain import (
+    DisplaySettings,
+    GroupCredentialsError,
+    ResourceNotFoundError,
+    ScheduleRuleNotFoundError,
+)
 from sports_ticker.domain.settings import settings_to_mapping
 from sports_ticker.firmware import FirmwareManifest
 from sports_ticker.integrations import SpotifyIntegrationError
 from sports_ticker.application.schedule import block_to_mapping, condition_to_mapping
 from sports_ticker.providers.stock_catalog import StockSymbolCatalog
+
+from .rate_limit import SlidingWindowRateLimiter
 
 
 class ApiError(Exception):
@@ -43,14 +50,31 @@ def register_routes(
 ) -> None:
     """Register rewrite routes against one injected application."""
 
+    limiter = SlidingWindowRateLimiter()
+    app.extensions["sports_ticker.rate_limiter"] = limiter
+
+    @app.after_request
+    def apply_security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
+
     @app.errorhandler(ApiError)
     def handle_api_error(error: ApiError):
-        return _error_response(error.message, error.status_code, error.code)
+        return _error_response(
+            error.message,
+            error.status_code,
+            error.code,
+            retry_after=getattr(error, "retry_after", None),
+        )
 
-    @app.errorhandler(KeyError)
-    def handle_missing_resource(error: KeyError):
-        identifier = error.args[0] if error.args else "resource"
-        return _error_response(f"ticker not found: {identifier}", 404, "not_found")
+    @app.errorhandler(ResourceNotFoundError)
+    def handle_missing_resource(error: ResourceNotFoundError):
+        return _error_response(str(error), 404, "not_found")
+
+    @app.errorhandler(GroupCredentialsError)
+    def handle_group_credentials(error: GroupCredentialsError):
+        return _error_response(str(error), 403, "forbidden")
 
     @app.errorhandler(TypeError)
     def handle_type_error(error: TypeError):
@@ -158,6 +182,7 @@ def register_routes(
 
     @app.get("/api/v2/catalog/stocks")
     def catalog_stocks():
+        _enforce_rate_limit(limiter, "catalog_stocks", _client_ip(), limit=60, window_seconds=60.0)
         try:
             return jsonify({"stocks": app.extensions["sports_ticker.stock_catalog"].search(request.args.get("q", ""))})
         except ValueError as error:
@@ -238,6 +263,7 @@ def register_routes(
 
     @app.post("/api/v2/devices/register")
     def register_device():
+        _enforce_rate_limit(limiter, "devices_register", _client_ip(), limit=30, window_seconds=60.0)
         token = str(request.headers.get("X-Device-Token") or "")
         if not token:
             raise ApiError("device authorization is required", 401, "unauthorized")
@@ -281,6 +307,16 @@ def register_routes(
 
     @app.post("/api/v2/pairings/exchange")
     def exchange_pairing_code():
+        client_key = _client_ip()
+        locked, retry_after = limiter.is_locked(
+            "pairings_exchange_failures",
+            client_key,
+            limit=6,
+            window_seconds=300.0,
+        )
+        if locked:
+            raise _rate_limit_error(retry_after)
+        _enforce_rate_limit(limiter, "pairings_exchange", client_key, limit=15, window_seconds=60.0)
         payload = _json_object()
         _check_keys(payload, {"pairing_code", "controller_group_id", "controller_group_secret"})
         pairing_code = payload.get("pairing_code")
@@ -292,11 +328,16 @@ def register_routes(
             raise ApiError("controller_group_id must be a string", 400, "invalid_request")
         if group_secret is not None and not isinstance(group_secret, str):
             raise ApiError("controller_group_secret must be a string", 400, "invalid_request")
-        ticker, token, returned_group_id, returned_group_secret = application.exchange_pairing_code(
-            pairing_code,
-            controller_group_id=group_id,
-            controller_group_secret=group_secret,
-        )
+        try:
+            ticker, token, returned_group_id, returned_group_secret = application.exchange_pairing_code(
+                pairing_code,
+                controller_group_id=group_id,
+                controller_group_secret=group_secret,
+            )
+        except (ValueError, GroupCredentialsError):
+            limiter.record_failure("pairings_exchange_failures", client_key, window_seconds=300.0)
+            raise
+        limiter.reset("pairings_exchange_failures", client_key)
         return jsonify(
             {
                 "ticker_id": ticker.ticker_id,
@@ -367,7 +408,7 @@ def register_routes(
         values = _schedule_block_values(_json_object(), require_all=False)
         try:
             block = application.update_schedule_block(identifier, block_id, **values)
-        except KeyError as error:
+        except ScheduleRuleNotFoundError as error:
             raise ApiError(f"schedule block not found: {block_id}", 404, "not_found") from error
         return jsonify(block_to_mapping(block))
 
@@ -397,7 +438,7 @@ def register_routes(
         values = _schedule_condition_values(_json_object(), require_all=False)
         try:
             condition = application.update_schedule_condition(identifier, condition_id, **values)
-        except KeyError as error:
+        except ScheduleRuleNotFoundError as error:
             raise ApiError(
                 f"schedule condition not found: {condition_id}",
                 404,
@@ -614,7 +655,7 @@ def _json_object() -> dict[str, Any]:
 
 
 def _patch_values(payload: Mapping[str, Any]) -> dict[str, Any]:
-    _check_keys(payload, {"name", "display_settings", "settings", "pairing", "device", "schedule_override"})
+    _check_keys(payload, {"name", "display_settings", "settings", "schedule_override"})
     if "display_settings" in payload and "settings" in payload:
         raise ApiError("provide display_settings or settings, not both", 400, "invalid_request")
     changes: dict[str, Any] = {}
@@ -624,10 +665,6 @@ def _patch_values(payload: Mapping[str, Any]) -> dict[str, Any]:
         changes["name"] = payload["name"]
     if "display_settings" in payload or "settings" in payload:
         changes["display_settings"] = _settings_value(payload)
-    if "pairing" in payload:
-        changes["pairing"] = _optional_mapping(payload, "pairing")
-    if "device" in payload:
-        changes["device"] = _optional_mapping(payload, "device")
     if "schedule_override" in payload:
         if not isinstance(payload["schedule_override"], bool):
             raise ApiError("schedule_override must be a boolean", 400, "invalid_request")
@@ -679,13 +716,6 @@ def _event_values(payload: Mapping[str, Any], default_kind: str) -> dict[str, An
         if key in payload:
             values[key] = payload[key]
     return values
-
-
-def _optional_mapping(payload: Mapping[str, Any], key: str) -> Mapping[str, Any] | None:
-    value = payload.get(key)
-    if value is not None and not isinstance(value, Mapping):
-        raise ApiError(f"{key} must be an object or null", 400, "invalid_request")
-    return value
 
 
 def _check_keys(payload: Mapping[str, Any], allowed: set[str]) -> None:
@@ -747,7 +777,6 @@ def _controller_ticker_owner(application: BackendApplication, ticker_id: str) ->
 
     identifier = _ticker_id(ticker_id)
     token = _controller_token()
-    _require_ticker(application, identifier)
     if not application.authorize_controller(identifier, token):
         raise ApiError("controller authorization is invalid", 403, "forbidden")
     return identifier
@@ -776,9 +805,12 @@ def _ticker_value(ticker: Any, application: BackendApplication) -> dict[str, Any
     settings = ticker.display_settings
     pairing = ticker.pairing
     device = ticker.device
+    last_seen = device.last_seen_at
+    online = bool(last_seen is not None and max(0.0, float(application._clock()) - float(last_seen)) <= 90)
     return {
         "ticker_id": ticker.ticker_id,
         "name": ticker.name,
+        "online": online,
         "profile": ticker.profile.to_mapping(),
         "display_settings": settings_to_mapping(settings),
         "schedule_override": application.schedule_override(ticker.ticker_id),
@@ -938,8 +970,39 @@ def _json_value(value: Any) -> Any:
     raise TypeError(f"value of type {type(value).__name__} is not JSON-ready")
 
 
-def _error_response(message: str, status_code: int, code: str):
-    return jsonify({"error": {"code": code, "message": message}}), status_code
+def _client_ip() -> str:
+    forwarded = str(request.headers.get("X-Forwarded-For") or "").strip()
+    if forwarded:
+        first_hop = forwarded.split(",", 1)[0].strip()
+        if first_hop:
+            return first_hop
+    return str(request.remote_addr or "unknown").strip() or "unknown"
+
+
+def _rate_limit_error(retry_after: int) -> ApiError:
+    error = ApiError("too many requests; try again later", 429, "rate_limited")
+    error.retry_after = max(1, int(retry_after))  # type: ignore[attr-defined]
+    return error
+
+
+def _enforce_rate_limit(
+    limiter: SlidingWindowRateLimiter,
+    scope: str,
+    key: str,
+    *,
+    limit: int,
+    window_seconds: float,
+) -> None:
+    allowed, retry_after = limiter.allow(scope, key, limit=limit, window_seconds=window_seconds)
+    if not allowed:
+        raise _rate_limit_error(retry_after)
+
+
+def _error_response(message: str, status_code: int, code: str, *, retry_after: int | None = None):
+    response = jsonify({"error": {"code": code, "message": message}})
+    if retry_after is not None:
+        response.headers["Retry-After"] = str(max(1, int(retry_after)))
+    return response, status_code
 
 
 __all__ = ["ApiError", "register_routes"]

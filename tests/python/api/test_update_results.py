@@ -28,7 +28,7 @@ def test_boot_failure_quarantines_only_assigned_family_and_preserves_controls(tm
         before = {item.ticker_id: item for item in app.repository.list_tickers()}
         result = client.post(route, json=report, headers={"X-Device-Token": tokens["mini-a"]})
         assert result.status_code == 200
-        assert result.get_json() == {"accepted": True, "quarantined": True, "cancelled": 2}
+        assert result.get_json() == {"accepted": True, "quarantined": True, "cancelled": 1}
         assert client.post(route, json=report, headers={"X-Device-Token": tokens["mini-a"]}).get_json()["accepted"]
         for identity in tokens:
             ticker = app.get_ticker(identity)
@@ -66,14 +66,18 @@ def test_download_failure_remains_retryable_and_cannot_claim_another_release(tmp
         attempt = next(item["id"] for item in ticker.device.metadata["pending_commands"] if item["type"] == "update")
         report = {"id": attempt, "version": "new", "running_version": "old", "status": "download_failed", "reason": "download"}
         ledger = app.repository.updates
-        assert not ledger.report("mini", report, 100)["quarantined"]
+        failed = ledger.report("mini", report, 100)
+        assert not failed["quarantined"]
+        assert failed["cancelled"] == 0
         assert not app.get_ticker("mini").device.metadata["pending_commands"]
         with pytest.raises(ValueError, match="assigned"):
             ledger.report("mini", {**report, "version": "other"}, 101)
         retry = app.request_update("mini", "new")
         retry_id = next(item["id"] for item in retry.device.metadata["pending_commands"] if item["type"] == "update")
         assert retry_id != attempt
-        assert ledger.report("mini", {**report, "id": retry_id, "status": "installed", "running_version": "new", "reason": ""}, 102)["accepted"]
+        installed = ledger.report("mini", {**report, "id": retry_id, "status": "installed", "running_version": "new", "reason": ""}, 102)
+        assert installed["accepted"]
+        assert installed["cancelled"] == 0
         assert not app.get_ticker("mini").device.metadata["pending_commands"]
     finally:
         app.close()

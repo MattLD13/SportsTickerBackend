@@ -7,18 +7,23 @@ import hmac
 import sqlite3
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
 from sports_ticker.domain import (
     DisplaySettings,
+    EventNotFoundError,
+    GroupCredentialsError,
     NewsEvent,
     OverlayEvent,
     ScheduleBlock,
     ScheduleCondition,
+    ScheduleRuleNotFoundError,
     ScoreAlertEvent,
+    SpotifyAccountNotFoundError,
+    TickerNotFoundError,
 )
 
 from sports_ticker.domain.settings import settings_from_mapping, settings_to_mapping
@@ -98,6 +103,20 @@ def _device(value: DeviceMetadata | Mapping[str, Any] | None) -> DeviceMetadata:
     )
 
 
+_TICKER_SELECT = (
+    "SELECT t.ticker_id, t.name, t.created_at, t.updated_at, "
+    "d.settings_json, "
+    "p.pairing_code, p.pairing_code_expires_at, p.controller_group_id, "
+    "p.paired AS pairing_paired, p.client_ids_json, "
+    "dev.last_seen_at AS device_last_seen_at, dev.metadata_json AS device_metadata_json "
+    "FROM tickers AS t "
+    "LEFT JOIN ticker_display_settings AS d ON d.ticker_id = t.ticker_id "
+    "LEFT JOIN ticker_pairing AS p ON p.ticker_id = t.ticker_id "
+    "LEFT JOIN ticker_devices AS dev ON dev.ticker_id = t.ticker_id"
+)
+_CONTROLLER_SESSION_REFRESH_SECONDS = 60.0
+
+
 class TickerRepository:
     """Persist global settings and isolated ticker records in SQLite."""
 
@@ -112,6 +131,12 @@ class TickerRepository:
             self._owns_connection = True
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")
+        self._connection.execute("PRAGMA busy_timeout = 5000")
+        if self._owns_connection:
+            target = str(database).strip()
+            if target != ":memory:" and not target.startswith("file::memory:"):
+                self._connection.execute("PRAGMA journal_mode = WAL")
+                self._connection.execute("PRAGMA synchronous = NORMAL")
         self._lock = threading.RLock()
         self._create_schema()
         from .update_ledger import UpdateLedger
@@ -247,29 +272,6 @@ class TickerRepository:
                     created_at REAL NOT NULL,
                     last_used_at REAL NOT NULL,
                     FOREIGN KEY (ticker_id) REFERENCES tickers(ticker_id) ON DELETE CASCADE
-                );
-                """,
-                """
-                CREATE TABLE IF NOT EXISTS schedule_blocks (
-                    id TEXT PRIMARY KEY,
-                    day_group TEXT NOT NULL CHECK (day_group IN ('weekdays', 'weekends')),
-                    start_minute INTEGER NOT NULL,
-                    end_minute INTEGER NOT NULL,
-                    mode TEXT NOT NULL,
-                    enabled INTEGER NOT NULL,
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
-                );
-                """,
-                """
-                CREATE TABLE IF NOT EXISTS schedule_conditions (
-                    id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL CHECK (kind IN ('live_games')),
-                    threshold INTEGER NOT NULL,
-                    mode TEXT NOT NULL,
-                    enabled INTEGER NOT NULL,
-                    created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
                 );
                 """,
                 """
@@ -441,25 +443,25 @@ class TickerRepository:
 
     def merge_device_telemetry(self, ticker_id: str, values: Mapping[str, Any], *, now: float) -> TickerRecord:
         """Merge device facts without overwriting concurrent server commands."""
-        with self._transaction():
-            ticker = self.get_ticker(ticker_id)
-            if ticker is None:
-                raise KeyError(ticker_id)
-            metadata = dict(ticker.device.metadata)
-            metadata.update({key: value for key, value in values.items() if key not in {"last_seen", "last_seen_at"}})
-            return self.update_ticker(ticker_id, device=DeviceMetadata(last_seen_at=now, metadata=metadata))
+
+        def _merge(_current: TickerRecord, metadata: dict[str, Any]) -> bool:
+            metadata.update(
+                {key: value for key, value in values.items() if key not in {"last_seen", "last_seen_at"}}
+            )
+            return True
+
+        return self.mutate_device_metadata(ticker_id, _merge, last_seen_at=now)
 
     def set_device_credential_hash(self, ticker_id: str, token_sha256: str, *, now: float) -> None:
         """Rotate one device credential through an authorized application operation."""
         from .device_credentials import validate_device_hash
         digest = validate_device_hash(token_sha256)
         with self._transaction():
-            if self.get_ticker(ticker_id) is None:
-                raise KeyError(ticker_id)
+            self._require_ticker_locked(str(ticker_id).strip())
             self._connection.execute(
                 "INSERT INTO device_credentials(ticker_id, token_sha256, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(ticker_id) DO UPDATE SET token_sha256=excluded.token_sha256, updated_at=excluded.updated_at",
-                (ticker_id, digest, now),
+                (str(ticker_id).strip(), digest, now),
             )
 
     def authorize_device(self, ticker_id: str, token: str) -> bool:
@@ -557,47 +559,35 @@ class TickerRepository:
         identifier = str(ticker_id).strip()
         with self._lock:
             row = self._connection.execute(
-                "SELECT ticker_id, name, created_at, updated_at FROM tickers WHERE ticker_id = ?",
+                f"{_TICKER_SELECT} WHERE t.ticker_id = ?",
                 (identifier,),
             ).fetchone()
             if row is None:
                 return None
-            return self._read_record(row)
+            return self._record_from_joined_row(row)
 
-    def _read_record(self, row: sqlite3.Row) -> TickerRecord:
-        ticker_id = row["ticker_id"]
-        display_row = self._connection.execute(
-            "SELECT settings_json FROM ticker_display_settings WHERE ticker_id = ?",
-            (ticker_id,),
-        ).fetchone()
-        pairing_row = self._connection.execute(
-            "SELECT pairing_code, pairing_code_expires_at, controller_group_id, paired, client_ids_json FROM ticker_pairing WHERE ticker_id = ?",
-            (ticker_id,),
-        ).fetchone()
-        device_row = self._connection.execute(
-            "SELECT last_seen_at, metadata_json FROM ticker_devices WHERE ticker_id = ?",
-            (ticker_id,),
-        ).fetchone()
+    @staticmethod
+    def _record_from_joined_row(row: sqlite3.Row) -> TickerRecord:
         pairing = None
-        if pairing_row is not None:
+        if row["pairing_paired"] is not None:
             pairing = PairingState(
-                pairing_code=pairing_row["pairing_code"],
-                pairing_code_expires_at=pairing_row["pairing_code_expires_at"],
-                controller_group_id=pairing_row["controller_group_id"],
-                paired=bool(pairing_row["paired"]),
-                client_ids=tuple(json.loads(pairing_row["client_ids_json"])),
+                pairing_code=row["pairing_code"],
+                pairing_code_expires_at=row["pairing_code_expires_at"],
+                controller_group_id=row["controller_group_id"],
+                paired=bool(row["pairing_paired"]),
+                client_ids=tuple(json.loads(row["client_ids_json"])),
             )
         device = DeviceMetadata()
-        if device_row is not None:
+        if row["device_metadata_json"] is not None:
             device = DeviceMetadata(
-                last_seen_at=device_row["last_seen_at"],
-                metadata=json.loads(device_row["metadata_json"]),
+                last_seen_at=row["device_last_seen_at"],
+                metadata=json.loads(row["device_metadata_json"]),
             )
         display = DisplaySettings()
-        if display_row is not None:
-            display = settings_from_mapping(json.loads(display_row["settings_json"]))
+        if row["settings_json"] is not None:
+            display = settings_from_mapping(json.loads(row["settings_json"]))
         return TickerRecord(
-            ticker_id=ticker_id,
+            ticker_id=row["ticker_id"],
             name=row["name"],
             display_settings=display,
             pairing=pairing,
@@ -609,9 +599,9 @@ class TickerRepository:
     def list_tickers(self) -> tuple[TickerRecord, ...]:
         with self._lock:
             rows = self._connection.execute(
-                "SELECT ticker_id, name, created_at, updated_at FROM tickers ORDER BY ticker_id"
+                f"{_TICKER_SELECT} ORDER BY t.ticker_id"
             ).fetchall()
-            return tuple(self._read_record(row) for row in rows)
+            return tuple(self._record_from_joined_row(row) for row in rows)
 
     def create_ticker_schedule_block(self, block: ScheduleBlock) -> ScheduleBlock:
         """Persist one recurring schedule block for one ticker."""
@@ -691,7 +681,7 @@ class TickerRepository:
                 ),
             )
             if cursor.rowcount != 1:
-                raise KeyError(block.id)
+                raise ScheduleRuleNotFoundError(block.id, resource="schedule block")
         return self.get_ticker_schedule_block(block.ticker_id, block.id)  # type: ignore[return-value]
 
     def delete_ticker_schedule_block(self, ticker_id: str, block_id: str) -> bool:
@@ -787,7 +777,7 @@ class TickerRepository:
                 ),
             )
             if cursor.rowcount != 1:
-                raise KeyError(condition.id)
+                raise ScheduleRuleNotFoundError(condition.id, resource="schedule condition")
         return self.get_ticker_schedule_condition(condition.ticker_id, condition.id)  # type: ignore[return-value]
 
     def delete_ticker_schedule_condition(self, ticker_id: str, condition_id: str) -> bool:
@@ -806,7 +796,7 @@ class TickerRepository:
         """Return one temporary override expiry and clear expired state."""
 
         identifier = str(ticker_id).strip()
-        with self._transaction():
+        with self._lock:
             row = self._connection.execute(
                 "SELECT expires_at FROM ticker_schedule_overrides WHERE ticker_id = ? AND enabled = 1",
                 (identifier,),
@@ -814,13 +804,14 @@ class TickerRepository:
             if row is None:
                 return None
             expires_at = float(row["expires_at"])
-            if expires_at <= float(now):
-                self._connection.execute(
-                    "DELETE FROM ticker_schedule_overrides WHERE ticker_id = ?",
-                    (identifier,),
-                )
-                return None
-            return expires_at
+            if expires_at > float(now):
+                return expires_at
+        with self._transaction():
+            self._connection.execute(
+                "DELETE FROM ticker_schedule_overrides WHERE ticker_id = ? AND expires_at <= ?",
+                (identifier, float(now)),
+            )
+        return None
 
     def schedule_override_enabled(self, ticker_id: str, *, now: float | None = None) -> bool:
         """Return whether one ticker has a live temporary app override."""
@@ -865,17 +856,18 @@ class TickerRepository:
             return ()
         with self._lock:
             rows = self._connection.execute(
-                "SELECT DISTINCT t.ticker_id, t.name, t.created_at, t.updated_at "
-                "FROM tickers AS t "
-                "INNER JOIN controller_sessions AS s ON s.ticker_id = t.ticker_id "
-                "WHERE s.token_hash = ? OR EXISTS ("
+                f"{_TICKER_SELECT} "
+                "WHERE EXISTS ("
+                "SELECT 1 FROM controller_sessions AS s "
+                "WHERE s.ticker_id = t.ticker_id AND ("
+                "s.token_hash = ? OR EXISTS ("
                 "SELECT 1 FROM controller_sessions AS anchor "
                 "WHERE anchor.token_hash = ? AND anchor.controller_group_id IS NOT NULL "
-                "AND anchor.controller_group_id = s.controller_group_id) "
+                "AND anchor.controller_group_id = s.controller_group_id))) "
                 "ORDER BY t.ticker_id",
                 (digest, digest),
             ).fetchall()
-            return tuple(self._read_record(row) for row in rows)
+            return tuple(self._record_from_joined_row(row) for row in rows)
 
     def controller_group_id_for_ticker(self, ticker_id: str) -> str | None:
         """Return the shared controller group assigned to one ticker."""
@@ -900,27 +892,20 @@ class TickerRepository:
             value = None if row is None else row["controller_group_id"]
             return str(value).strip() if value else None
 
-    def update_ticker(
+    def update_ticker_settings(
         self,
         ticker_id: str,
         *,
         name: str | object = _UNSET,
         display_settings: DisplaySettings | Mapping[str, Any] | object = _UNSET,
-        settings: DisplaySettings | Mapping[str, Any] | object = _UNSET,
-        pairing: PairingState | Mapping[str, Any] | None | object = _UNSET,
-        device: DeviceMetadata | Mapping[str, Any] | None | object = _UNSET,
     ) -> TickerRecord:
-        if display_settings is not _UNSET and settings is not _UNSET:
-            raise TypeError("provide display_settings or settings, not both")
+        """Update ticker display settings or name inside one atomic transaction."""
+
         identifier = str(ticker_id).strip()
         with self._transaction():
-            row = self._connection.execute(
-                "SELECT ticker_id, name, created_at, updated_at FROM tickers WHERE ticker_id = ?",
-                (identifier,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(identifier)
-            current = self._read_record(row)
+            current = self.get_ticker(identifier)
+            if current is None:
+                raise TickerNotFoundError(identifier)
             next_settings = current.display_settings
             if display_settings is not _UNSET:
                 if isinstance(display_settings, Mapping):
@@ -930,36 +915,124 @@ class TickerRepository:
                     next_settings = settings_from_mapping(merged_settings)
                 else:
                     next_settings = settings_from_mapping(display_settings)  # type: ignore[arg-type]
-            elif settings is not _UNSET:
-                if isinstance(settings, Mapping):
-                    merged_settings = settings_to_mapping(current.display_settings)
-                    merged_settings.update(settings)
-                    _clear_incompatible_sports_pin(merged_settings)
-                    next_settings = settings_from_mapping(merged_settings)
-                else:
-                    next_settings = settings_from_mapping(settings)  # type: ignore[arg-type]
-            next_pairing = current.pairing if pairing is _UNSET else _pairing(pairing)  # type: ignore[arg-type]
-            next_device = current.device if device is _UNSET else _device(device)  # type: ignore[arg-type]
+            next_name = current.name if name is _UNSET else str(name)
+            now = time.time()
             next_record = TickerRecord(
                 ticker_id=current.ticker_id,
-                name=current.name if name is _UNSET else str(name),
+                name=next_name,
                 display_settings=next_settings,
-                pairing=next_pairing,
-                device=next_device,
+                pairing=current.pairing,
+                device=current.device,
                 created_at=current.created_at,
-                updated_at=time.time(),
+                updated_at=now,
             )
             self._connection.execute(
                 "UPDATE tickers SET name = ?, updated_at = ? WHERE ticker_id = ?",
                 (next_record.name, next_record.updated_at, identifier),
             )
-            self._connection.execute(
-                "DELETE FROM ticker_display_settings WHERE ticker_id = ?", (identifier,)
+            if display_settings is not _UNSET:
+                self._connection.execute(
+                    "INSERT INTO ticker_display_settings (ticker_id, settings_json) VALUES (?, ?) "
+                    "ON CONFLICT(ticker_id) DO UPDATE SET settings_json = excluded.settings_json",
+                    (identifier, _dump(settings_to_mapping(next_record.display_settings))),
+                )
+            return next_record
+
+    def mutate_device_metadata(
+        self,
+        ticker_id: str,
+        mutator: Callable[[TickerRecord, dict[str, Any]], bool | None],
+        *,
+        last_seen_at: float | None | object = _UNSET,
+    ) -> TickerRecord:
+        """Apply one atomic metadata transform without overwriting concurrent updates."""
+
+        identifier = str(ticker_id).strip()
+        with self._transaction():
+            current = self.get_ticker(identifier)
+            if current is None:
+                raise TickerNotFoundError(identifier)
+            metadata = dict(current.device.metadata)
+            changed = mutator(current, metadata)
+            if changed is False and last_seen_at is _UNSET:
+                return current
+            next_last_seen = current.device.last_seen_at if last_seen_at is _UNSET else last_seen_at
+            next_device = DeviceMetadata(last_seen_at=next_last_seen, metadata=metadata)  # type: ignore[arg-type]
+            now = time.time()
+            next_record = TickerRecord(
+                ticker_id=current.ticker_id,
+                name=current.name,
+                display_settings=current.display_settings,
+                pairing=current.pairing,
+                device=next_device,
+                created_at=current.created_at,
+                updated_at=now,
             )
-            self._connection.execute("DELETE FROM ticker_pairing WHERE ticker_id = ?", (identifier,))
-            self._connection.execute("DELETE FROM ticker_devices WHERE ticker_id = ?", (identifier,))
-            self._write_children(next_record)
-        return self.get_ticker(identifier)  # type: ignore[return-value]
+            self._connection.execute(
+                "INSERT INTO ticker_devices (ticker_id, last_seen_at, metadata_json) VALUES (?, ?, ?) "
+                "ON CONFLICT(ticker_id) DO UPDATE SET "
+                "last_seen_at = excluded.last_seen_at, metadata_json = excluded.metadata_json",
+                (identifier, next_device.last_seen_at, _dump(next_device.metadata)),
+            )
+            self._connection.execute(
+                "UPDATE tickers SET updated_at = ? WHERE ticker_id = ?",
+                (now, identifier),
+            )
+            return next_record
+
+    def update_pairing_state(
+        self,
+        ticker_id: str,
+        pairing: PairingState | Mapping[str, Any] | None,
+    ) -> TickerRecord:
+        """Replace pairing state for one ticker inside an atomic transaction."""
+
+        identifier = str(ticker_id).strip()
+        with self._transaction():
+            current = self.get_ticker(identifier)
+            if current is None:
+                raise TickerNotFoundError(identifier)
+            next_pairing = _pairing(pairing)
+            now = time.time()
+            next_record = TickerRecord(
+                ticker_id=current.ticker_id,
+                name=current.name,
+                display_settings=current.display_settings,
+                pairing=next_pairing,
+                device=current.device,
+                created_at=current.created_at,
+                updated_at=now,
+            )
+            if next_pairing is None:
+                self._connection.execute(
+                    "DELETE FROM ticker_pairing WHERE ticker_id = ?",
+                    (identifier,),
+                )
+            else:
+                self._connection.execute(
+                    "INSERT INTO ticker_pairing "
+                    "(ticker_id, pairing_code, pairing_code_expires_at, controller_group_id, paired, client_ids_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(ticker_id) DO UPDATE SET "
+                    "pairing_code = excluded.pairing_code, "
+                    "pairing_code_expires_at = excluded.pairing_code_expires_at, "
+                    "controller_group_id = excluded.controller_group_id, "
+                    "paired = excluded.paired, "
+                    "client_ids_json = excluded.client_ids_json",
+                    (
+                        identifier,
+                        next_pairing.pairing_code,
+                        next_pairing.pairing_code_expires_at,
+                        next_pairing.controller_group_id,
+                        int(next_pairing.paired),
+                        _dump(next_pairing.client_ids),
+                    ),
+                )
+            self._connection.execute(
+                "UPDATE tickers SET updated_at = ? WHERE ticker_id = ?",
+                (now, identifier),
+            )
+            return next_record
 
     def delete_ticker(self, ticker_id: str) -> bool:
         identifier = str(ticker_id).strip()
@@ -1006,7 +1079,7 @@ class TickerRepository:
                 existing = {str(row["ticker_id"]) for row in rows}
                 missing = [ticker_id for ticker_id in targets if ticker_id not in existing]
                 if missing:
-                    raise KeyError(missing[0])
+                    raise TickerNotFoundError(missing[0])
             try:
                 self._connection.execute(
                     "INSERT INTO overlay_events "
@@ -1055,32 +1128,29 @@ class TickerRepository:
 
         identifier = str(ticker_id).strip()
         current_time = time.time() if now is None else float(now)
+        if event_type is not None and event_type not in {"alerts", "news"}:
+            raise ValueError("event_type must be alerts or news")
         with self._lock:
             self._require_ticker_locked(identifier)
             query = (
-                "SELECT event_id, event_type, kind, payload_json, created_at, expires_at, "
-                "target_ticker_ids_json, delivery_state FROM overlay_events "
-                "WHERE created_at <= ? AND expires_at > ? AND delivery_state = 'pending'"
+                "SELECT e.event_id, e.event_type, e.kind, e.payload_json, e.created_at, e.expires_at, "
+                "e.target_ticker_ids_json, e.delivery_state "
+                "FROM overlay_events AS e "
+                "LEFT JOIN overlay_event_deliveries AS d "
+                "ON d.event_id = e.event_id AND d.ticker_id = ? "
+                "WHERE e.created_at <= ? AND e.expires_at > ? AND e.delivery_state = 'pending' "
+                "AND (d.delivery_state IS NULL OR d.delivery_state != 'acknowledged')"
             )
-            parameters: list[Any] = [current_time, current_time]
+            parameters: list[Any] = [identifier, current_time, current_time]
             if event_type is not None:
-                if event_type not in {"alerts", "news"}:
-                    raise ValueError("event_type must be alerts or news")
-                query += " AND event_type = ?"
+                query += " AND e.event_type = ?"
                 parameters.append(event_type)
-            query += " ORDER BY created_at, event_id"
+            query += " ORDER BY e.created_at, e.event_id"
             rows = self._connection.execute(query, tuple(parameters)).fetchall()
             result: list[OverlayEvent] = []
             for row in rows:
                 targets = self._event_targets(row)
                 if targets is not None and identifier not in targets:
-                    continue
-                delivery = self._connection.execute(
-                    "SELECT delivery_state FROM overlay_event_deliveries "
-                    "WHERE event_id = ? AND ticker_id = ?",
-                    (row["event_id"], identifier),
-                ).fetchone()
-                if delivery is not None and delivery["delivery_state"] == "acknowledged":
                     continue
                 result.append(self._event_from_row(row))
             return tuple(result)
@@ -1135,7 +1205,7 @@ class TickerRepository:
                 (event_identifier,),
             ).fetchone()
             if row is None:
-                raise KeyError(event_identifier)
+                raise EventNotFoundError(event_identifier)
             if row["expires_at"] <= current_time:
                 return False
             targets = self._event_targets(row)
@@ -1186,7 +1256,7 @@ class TickerRepository:
                 "ON CONFLICT(ticker_id, spotify_account_id) DO UPDATE SET "
                 "display_name = excluded.display_name, scopes_json = excluded.scopes_json, "
                 "refresh_token_ciphertext = excluded.refresh_token_ciphertext, "
-                "status = excluded.status, updated_at = excluded.updated_at",
+                "status = excluded.status, priority = excluded.priority, updated_at = excluded.updated_at",
                 (
                     connection.ticker_id,
                     connection.spotify_account_id,
@@ -1209,7 +1279,7 @@ class TickerRepository:
         """Read one encrypted Spotify connection for backend-only use."""
 
         identifier = str(ticker_id).strip()
-        account_id = str(spotify_account_id).strip()
+        account_id = "" if spotify_account_id is None else str(spotify_account_id).strip()
         clause = "WHERE ticker_id = ?"
         values: tuple[str, ...] = (identifier,)
         if account_id:
@@ -1342,6 +1412,14 @@ class TickerRepository:
         identifier = str(group_id).strip()
         account_id = str(spotify_account_id or "").strip()
         with self._transaction():
+            if account_id:
+                row = self._connection.execute(
+                    "SELECT 1 FROM spotify_group_connections "
+                    "WHERE controller_group_id = ? AND spotify_account_id = ?",
+                    (identifier, account_id),
+                ).fetchone()
+                if row is None:
+                    raise SpotifyAccountNotFoundError(account_id)
             self._connection.execute(
                 "UPDATE spotify_group_connections SET priority = 0 WHERE controller_group_id = ?",
                 (identifier,),
@@ -1386,7 +1464,7 @@ class TickerRepository:
                     (identifier, account_id),
                 ).fetchone()
                 if row is None:
-                    raise KeyError(account_id)
+                    raise SpotifyAccountNotFoundError(account_id)
             self._connection.execute(
                 "UPDATE spotify_connections SET priority = 0 WHERE ticker_id = ?",
                 (identifier,),
@@ -1459,18 +1537,20 @@ class TickerRepository:
                 raise ValueError("pairing code belongs to another controller group")
             session_group_id = group_id
             if group_id is not None:
+                assert secret_hash is not None
                 group_row = self._connection.execute(
-                    "SELECT group_id FROM controller_groups WHERE group_id = ? AND secret_hash = ?",
-                    (group_id, secret_hash),
+                    "SELECT secret_hash FROM controller_groups WHERE group_id = ?",
+                    (group_id,),
                 ).fetchone()
                 if group_row is None:
                     if stored_group_id is not None:
-                        raise ValueError("controller group credentials are invalid")
+                        raise GroupCredentialsError("controller group credentials are invalid")
                     self._connection.execute(
                         "INSERT INTO controller_groups (group_id, secret_hash, created_at) VALUES (?, ?, ?)",
                         (group_id, secret_hash, current_time),
                     )
-                    session_group_id = group_id
+                elif not hmac.compare_digest(str(group_row["secret_hash"]), secret_hash):
+                    raise GroupCredentialsError("controller group credentials are invalid")
             self._connection.execute(
                 "INSERT INTO controller_sessions (token_hash, ticker_id, controller_group_id, created_at, last_used_at) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -1480,13 +1560,10 @@ class TickerRepository:
                 "UPDATE ticker_pairing SET paired = 1, pairing_code = NULL, pairing_code_expires_at = NULL, controller_group_id = ? WHERE ticker_id = ?",
                 (stored_group_id or group_id, ticker_id),
             )
-            ticker_row = self._connection.execute(
-                "SELECT ticker_id, name, created_at, updated_at FROM tickers WHERE ticker_id = ?",
-                (ticker_id,),
-            ).fetchone()
-            if ticker_row is None:
-                raise KeyError(ticker_id)
-            return self._read_record(ticker_row)
+            record = self.get_ticker(ticker_id)
+            if record is None:
+                raise TickerNotFoundError(ticker_id)
+            return record
 
     def issue_pairing_code(
         self,
@@ -1524,13 +1601,10 @@ class TickerRepository:
                     "UPDATE ticker_pairing SET pairing_code = ?, pairing_code_expires_at = ? WHERE ticker_id = ?",
                     (code, expires_at, identifier),
                 )
-            ticker_row = self._connection.execute(
-                "SELECT ticker_id, name, created_at, updated_at FROM tickers WHERE ticker_id = ?",
-                (identifier,),
-            ).fetchone()
-            if ticker_row is None:
-                raise KeyError(identifier)
-            return self._read_record(ticker_row)
+            record = self.get_ticker(identifier)
+            if record is None:
+                raise TickerNotFoundError(identifier)
+            return record
 
     def unpair_ticker(
         self,
@@ -1575,13 +1649,10 @@ class TickerRepository:
                 "UPDATE tickers SET updated_at = ? WHERE ticker_id = ?",
                 (time.time(), identifier),
             )
-            row = self._connection.execute(
-                "SELECT ticker_id, name, created_at, updated_at FROM tickers WHERE ticker_id = ?",
-                (identifier,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(identifier)
-            return self._read_record(row)
+            record = self.get_ticker(identifier)
+            if record is None:
+                raise TickerNotFoundError(identifier)
+            return record
 
     def authorize_controller(
         self,
@@ -1597,14 +1668,22 @@ class TickerRepository:
         if not identifier or not digest:
             return False
         current_time = time.time() if now is None else float(now)
-        with self._transaction():
-            cursor = self._connection.execute(
-                "UPDATE controller_sessions SET last_used_at = ? "
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT last_used_at FROM controller_sessions "
                 "WHERE token_hash = ? AND (ticker_id = ? OR (controller_group_id IS NOT NULL AND EXISTS ("
                 "SELECT 1 FROM ticker_pairing WHERE ticker_id = ? AND controller_group_id = controller_sessions.controller_group_id)))",
-                (current_time, digest, identifier, identifier),
-            )
-            return cursor.rowcount == 1
+                (digest, identifier, identifier),
+            ).fetchone()
+        if row is None:
+            return False
+        if current_time - float(row["last_used_at"]) >= _CONTROLLER_SESSION_REFRESH_SECONDS:
+            with self._transaction():
+                self._connection.execute(
+                    "UPDATE controller_sessions SET last_used_at = ? WHERE token_hash = ?",
+                    (current_time, digest),
+                )
+        return True
 
     def create_spotify_oauth_attempt(self, attempt: SpotifyOAuthAttempt) -> None:
         """Persist one authorization attempt before opening Spotify."""
@@ -1675,7 +1754,7 @@ class TickerRepository:
             "SELECT ticker_id FROM tickers WHERE ticker_id = ?", (ticker_id,)
         ).fetchone()
         if row is None:
-            raise KeyError(ticker_id)
+            raise TickerNotFoundError(ticker_id)
 
     @staticmethod
     def _event_targets(row: sqlite3.Row) -> tuple[str, ...] | None:
@@ -1707,9 +1786,6 @@ class TickerRepository:
 
     def list(self) -> tuple[TickerRecord, ...]:
         return self.list_tickers()
-
-    def update(self, *args: Any, **kwargs: Any) -> TickerRecord:
-        return self.update_ticker(*args, **kwargs)
 
     def delete(self, ticker_id: str) -> bool:
         return self.delete_ticker(ticker_id)

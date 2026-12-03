@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from uuid import uuid4
 
-from .models import DeviceMetadata
+from sports_ticker.domain import TickerNotFoundError
 
 
 class UpdateLedger:
@@ -36,8 +36,13 @@ class UpdateLedger:
                 if isinstance(legacy_reboot, Mapping):
                     commands.append({"id": legacy_reboot.get("id") or str(uuid4()), "type": "reboot", "payload": {}, "created_at": ticker.updated_at, "expires_at": ticker.updated_at + 900})
             if legacy_update is not None or legacy_reboot is not None:
-                metadata["pending_commands"] = commands
-                self.repository.update_ticker(ticker.ticker_id, device=DeviceMetadata(last_seen_at=ticker.device.last_seen_at, metadata=metadata))
+                def _migrate(_current, target_metadata):
+                    target_metadata.pop("pending_update", None)
+                    target_metadata.pop("pending_reboot", None)
+                    target_metadata["pending_commands"] = commands
+                    return True
+
+                self.repository.mutate_device_metadata(ticker.ticker_id, _migrate)
             for command in commands:
                 if not isinstance(command, Mapping) or command.get("type") != "update":
                     continue
@@ -58,25 +63,28 @@ class UpdateLedger:
         with self.repository._transaction():
             ticker = self.repository.get_ticker(ticker_id)
             if ticker is None:
-                raise KeyError(ticker_id)
+                raise TickerNotFoundError(ticker_id)
             family = ticker.profile.product_family
             if self.quarantined(family, version):
                 raise ValueError("release is quarantined for this ticker family")
             identifier = str(uuid4())
             command = {"id": identifier, "type": "update", "payload": {"version": version}, "created_at": now, "expires_at": now + 900}
-            metadata = dict(ticker.device.metadata)
-            previous = [item for item in metadata.get("pending_commands", ()) if isinstance(item, Mapping) and item.get("type") == "update"]
+            previous = [item for item in ticker.device.metadata.get("pending_commands", ()) if isinstance(item, Mapping) and item.get("type") == "update"]
             for item in previous:
                 old_version = str(item.get("payload", {}).get("version", ""))
                 self.db.execute("UPDATE update_attempts SET status='superseded',updated_at=? WHERE id=?", (now,item["id"]))
                 self._event(item["id"], ticker_id, family, old_version, "superseded", "", "", now)
-            commands = [dict(item) for item in metadata.get("pending_commands", ()) if isinstance(item, Mapping) and item.get("type") != "update"]
-            commands.append(command)
-            metadata["pending_commands"] = commands
             self.db.execute("INSERT OR IGNORE INTO update_releases(family, version) VALUES (?, ?)", (family, version))
             self.db.execute("INSERT INTO update_attempts VALUES (?, ?, ?, ?, 'queued', ?, ?)", (identifier, ticker_id, family, version, now, now))
             self._event(identifier, ticker_id, family, version, "queued", "", "", now)
-            return self.repository.update_ticker(ticker_id, device=DeviceMetadata(last_seen_at=ticker.device.last_seen_at, metadata=metadata))
+
+            def _queue(_current, metadata):
+                commands = [dict(item) for item in metadata.get("pending_commands", ()) if isinstance(item, Mapping) and item.get("type") != "update"]
+                commands.append(command)
+                metadata["pending_commands"] = commands
+                return True
+
+            return self.repository.mutate_device_metadata(ticker_id, _queue)
 
     def _event(self, attempt, ticker, family, version, status, running, reason, now):
         self.db.execute("INSERT OR IGNORE INTO update_events(attempt_id,ticker_id,family,version,status,running_version,reason,created_at) VALUES (?,?,?,?,?,?,?,?)", (attempt, ticker, family, version, status, running, reason, now))
@@ -129,13 +137,21 @@ class UpdateLedger:
                 if not removed:
                     continue
                 removed_ids = {item["id"] for item in removed}
-                metadata["pending_commands"] = [item for item in commands if item.get("id") not in removed_ids]
-                self.repository.update_ticker(target.ticker_id, device=DeviceMetadata(last_seen_at=target.device.last_seen_at, metadata=metadata))
+                def _clear_removed(_current, target_metadata):
+                    target_commands = [
+                        dict(item)
+                        for item in target_metadata.get("pending_commands", ())
+                        if isinstance(item, Mapping) and item.get("id") not in removed_ids
+                    ]
+                    target_metadata["pending_commands"] = target_commands
+                    return True
+
+                self.repository.mutate_device_metadata(target.ticker_id, _clear_removed)
                 for item in removed:
                     if item["id"] != identifier:
                         self.db.execute("UPDATE update_attempts SET status='cancelled',updated_at=? WHERE id=? AND status NOT IN ('installed','rolled_back')", (now,item["id"]))
                         self._event(item["id"], target.ticker_id, family, version, "cancelled", "", reason, now)
-                cancelled += len(removed)
+                        cancelled += 1
             return {"accepted": True, "quarantined": self.quarantined(family, version), "cancelled": cancelled}
 
     def history(self, limit: int = 200) -> dict:

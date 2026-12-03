@@ -53,6 +53,7 @@
       "weather_lon": -74.006
     },
     "name": "Ticker",
+    "online": true,
     "pairing": {
       "paired": false
     },

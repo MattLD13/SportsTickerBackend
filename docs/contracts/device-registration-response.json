@@ -26,6 +26,9 @@
         "name": {
           "type": "string"
         },
+        "online": {
+          "type": "boolean"
+        },
         "profile": {
           "$ref": "hardware-profile-response.json"
         },
@@ -89,6 +92,7 @@
       "required": [
         "ticker_id",
         "name",
+        "online",
         "profile",
         "display_settings",
         "schedule_override",

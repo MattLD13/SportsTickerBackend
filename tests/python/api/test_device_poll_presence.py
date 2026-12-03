@@ -42,7 +42,8 @@ def test_device_poll_omits_hidden_games_and_controller_read_retains_them(tmp_pat
     headers = {"X-Device-Token": "a" * 64}
     try:
         client.post("/api/v2/devices/register", json={"device_id": "mini"}, headers=headers)
-        application.update_ticker("mini", pairing={"paired": True}, display_settings={"sports_filter": "live"})
+        application.repository.update_pairing_state("mini", {"paired": True})
+        application.update_ticker("mini", display_settings={"sports_filter": "live"})
         settings = application.get_ticker("mini").display_settings
         items = tuple(ContentItem(id=state, family="sports", kind="nfl", data={"sport": "nfl", "state": state, "status": "Q1 10:00" if state == "in" else "7:00 PM", "away_abbr": "DAL", "home_abbr": "NYG"}) for state in ("in", "pre"))
         application.snapshot_store.replace(TickerSnapshot(ticker_id="mini", revision=1, observed_at=datetime.now(timezone.utc), content=items, alerts=(), news=(), effective_settings=settings))

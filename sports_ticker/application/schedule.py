@@ -14,7 +14,9 @@ from sports_ticker.domain import (
     DisplaySettings,
     ScheduleBlock,
     ScheduleCondition,
+    ScheduleRuleNotFoundError,
     SCHEDULE_DAY_NAMES,
+    TickerNotFoundError,
 )
 from sports_ticker.fleet import TickerRepository
 
@@ -112,7 +114,7 @@ class ScheduleService:
         identifier = self._require_ticker(ticker_id)
         current = self._repository.get_ticker_schedule_block(identifier, block_id)
         if current is None:
-            raise KeyError(str(block_id).strip())
+            raise ScheduleRuleNotFoundError(str(block_id).strip(), resource="schedule block")
         next_mode = changes.get("mode", current.mode)
         next_filter = changes.get("sports_filter", current.sports_filter)
         if str(next_mode).strip().lower() != "sports":
@@ -181,7 +183,7 @@ class ScheduleService:
         identifier = self._require_ticker(ticker_id)
         current = self._repository.get_ticker_schedule_condition(identifier, condition_id)
         if current is None:
-            raise KeyError(str(condition_id).strip())
+            raise ScheduleRuleNotFoundError(str(condition_id).strip(), resource="schedule condition")
         condition = ScheduleCondition(
             id=current.id,
             ticker_id=identifier,
@@ -395,7 +397,7 @@ class ScheduleService:
 
         identifier = str(ticker_id).strip()
         if not identifier or self._repository.get_ticker(identifier) is None:
-            raise KeyError(identifier)
+            raise TickerNotFoundError(identifier)
         return identifier
 
     def _active_block(self, ticker_id: str, local: datetime) -> ScheduleBlock | None:

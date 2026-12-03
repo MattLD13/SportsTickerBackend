@@ -375,11 +375,11 @@ def test_public_demo_sports_uses_live_snapshot_independent_of_ticker_mode(tmp_pa
         # User has their ticker set to weather mode and paired
         from sports_ticker.fleet import PairingState
         backend = app.extensions["sports_ticker.backend_application"]
-        backend.repository.update_ticker(
+        backend.repository.update_ticker_settings(
             ticker_id,
             display_settings=DisplaySettings(mode="weather", sports_filter="my_teams"),
-            pairing=PairingState(paired=True),
         )
+        backend.repository.update_pairing_state(ticker_id, PairingState(paired=True))
 
         # Snapshot in snapshot store has real sports content
         real_game = ContentItem(
@@ -443,11 +443,11 @@ def test_public_demo_sports_keeps_hardware_ads_off_server(tmp_path) -> None:
             live_delay_mode=True,
             live_delay_seconds=45,
         )
-        backend.repository.update_ticker(
+        backend.repository.update_ticker_settings(
             ticker_id,
             display_settings=settings,
-            pairing=PairingState(paired=True),
         )
+        backend.repository.update_pairing_state(ticker_id, PairingState(paired=True))
         games = tuple(
             ContentItem(
                 id=f"mlb-real-{index}",

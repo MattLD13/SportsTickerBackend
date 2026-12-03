@@ -1,5 +1,14 @@
 """Canonical backend domain models."""
 
+from .errors import (
+    DomainError,
+    EventNotFoundError,
+    GroupCredentialsError,
+    ResourceNotFoundError,
+    ScheduleRuleNotFoundError,
+    SpotifyAccountNotFoundError,
+    TickerNotFoundError,
+)
 from .models import (
     CONTENT_FAMILIES,
     DISPLAY_MODES,
@@ -24,14 +33,21 @@ __all__ = [
     "CONTENT_FAMILIES",
     "DISPLAY_MODES",
     "DisplaySettings",
+    "DomainError",
     "Event",
+    "EventNotFoundError",
+    "GroupCredentialsError",
     "News",
     "NewsEvent",
     "OverlayEvent",
+    "ResourceNotFoundError",
+    "ScheduleRuleNotFoundError",
     "ScoreAlert",
     "ScoreAlertEvent",
     "SnapshotContent",
     "SnapshotEvents",
+    "SpotifyAccountNotFoundError",
+    "TickerNotFoundError",
     "TickerSnapshot",
     "SCHEDULE_CONDITION_KINDS",
     "SCHEDULE_CONDITION_OPERATORS",
