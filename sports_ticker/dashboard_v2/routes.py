@@ -15,8 +15,10 @@ from concurrent.futures import wait
 from zoneinfo import ZoneInfo
 from threading import Lock, active_count
 
-from flask import abort, current_app, render_template, request, send_file
+from flask import abort, current_app, jsonify, render_template, request, send_file
 from PIL import Image
+
+from sports_ticker.api.rate_limit import SlidingWindowRateLimiter
 
 from sports_ticker.domain import DISPLAY_MODES, DisplaySettings
 from sports_ticker.fleet.profiles import TickerProfile
@@ -129,6 +131,9 @@ def demo_layouts():
 @dashboard_v2.get("/api/v2/demo/frame.png")
 def demo_frame():
     """Render public content through the current production Pi renderer."""
+    limited = _preview_rate_limit("demo_frame", limit=300, window_seconds=60.0)
+    if limited is not None:
+        return limited
     name = request.args.get("case", "")
     data_state = "example"
     row = layout_case(name) if name else None
@@ -173,6 +178,9 @@ def demo_frame():
 @dashboard_v2.get("/api/v2/demo/animation.png")
 def demo_animation():
     """Prepare consecutive production frames for smooth browser playback."""
+    limited = _preview_rate_limit("demo_animation", limit=20, window_seconds=60.0)
+    if limited is not None:
+        return limited
     mode = request.args.get("mode", "")
     if mode not in {"music", "weather"}:
         abort(400)
@@ -212,6 +220,36 @@ def _prevent_preview_caching(response):
 _STARTED_AT = monotonic()
 _SAMPLE_STARTED = time()
 _PREVIEW_LOCK = Lock()
+
+
+def _preview_rate_limit(scope: str, *, limit: int, window_seconds: float):
+    """Apply per-IP sliding-window throttling to unauthenticated demo renders."""
+
+    limiter = current_app.extensions.get("sports_ticker.rate_limiter")
+    if limiter is None:
+        limiter = current_app.extensions.setdefault(
+            "sports_ticker.demo_rate_limiter",
+            SlidingWindowRateLimiter(),
+        )
+    allowed, retry_after = limiter.allow(
+        scope,
+        request.remote_addr or "unknown",
+        limit=limit,
+        window_seconds=window_seconds,
+    )
+    if allowed:
+        return None
+    response = jsonify(
+        {
+            "error": {
+                "code": "rate_limited",
+                "message": "Too many preview requests",
+            }
+        }
+    )
+    response.status_code = 429
+    response.headers["Retry-After"] = str(retry_after)
+    return response
 
 
 def _version_hash() -> str:
@@ -388,8 +426,7 @@ def _live_sports_content() -> dict[str, list[dict[str, object]]]:
         live_delay_mode=ticker_settings.live_delay_mode,
         live_delay_seconds=ticker_settings.live_delay_seconds,
     )
-    with application.snapshot_store._lock:
-        snapshots = list(application.snapshot_store._snapshots.values())
+    snapshots = application.snapshot_store.list_snapshots()
     for snapshot in snapshots:
         if not snapshot.content:
             continue

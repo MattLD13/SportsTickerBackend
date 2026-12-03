@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from backend_ops.incidents import redact
+
 from ..domain import CONTENT_FAMILIES, ContentItem, DisplaySettings, TickerSnapshot
 from ..markets import selected_market_groups
 from ..providers.contracts import ProviderHealth
@@ -69,7 +71,7 @@ def project_data_v2(
         and str(snapshot.ticker_id).strip() == _LOGO_RENDERING_TARGET_TICKER_ID
     )
     for order, item in enumerate(snapshot.content):
-        family = item.family if item.family in content else item.family
+        family = item.family
         projected = _content_item(item, apply_logo_rendering=apply_logo_rendering)
         if family in {"sports", "racing"}:
             projected["rotation_order"] = order
@@ -311,17 +313,20 @@ def _health_value(health: ProviderHealth | Mapping[str, Any]) -> dict[str, Any]:
     """Copy provider health while keeping it separate from snapshot staleness."""
 
     if isinstance(health, ProviderHealth):
+        error = redact(health.error) if isinstance(health.error, str) else health.error
         return {
             "provider": health.provider,
             "healthy": health.healthy,
-            "error": health.error,
+            "error": error,
         }
     if not isinstance(health, Mapping):
         raise TypeError("health must be ProviderHealth or a mapping")
+    raw_error = health.get("error")
+    error = redact(raw_error) if isinstance(raw_error, str) else _json_value(raw_error)
     return {
         "provider": str(health.get("provider", "provider")),
         "healthy": bool(health.get("healthy", health.get("ok", False))),
-        "error": _json_value(health.get("error")),
+        "error": error,
     }
 
 

@@ -68,6 +68,7 @@ class PreviewRenderer:
     def __init__(self, assets) -> None:
         self._assets = assets
         self._lock = RLock()
+        self._animation_lock = RLock()
         self._sessions: OrderedDict[str, tuple] = OrderedDict()
         self._frames: OrderedDict[tuple, bytes] = OrderedDict()
         self._bytes = 0
@@ -96,11 +97,27 @@ class PreviewRenderer:
         from ticker_core.features.weather import WeatherRenderer
         from ticker_core.rendering import load_default_font_set
 
-        key = ("animation", mode, start.isoformat(), json.dumps(items, sort_keys=True), self._assets.revision)
+        items_json = json.dumps(items, sort_keys=True)
         with self._lock:
+            revision = self._assets.revision
+            key = ("animation", mode, start.isoformat(), items_json, revision)
             if key in self._frames:
                 self._frames.move_to_end(key)
                 return self._frames[key]
+
+        fallback_frame = (
+            Image.open(BytesIO(self.render([], mode, "pinned", start))).convert("RGB")
+            if not items
+            else None
+        )
+        with self._animation_lock:
+            with self._lock:
+                revision = self._assets.revision
+                key = ("animation", mode, start.isoformat(), items_json, revision)
+                if key in self._frames:
+                    self._frames.move_to_end(key)
+                    return self._frames[key]
+
             atlas = Image.new("RGB", (384, 32 * 90))
             game = deepcopy(items[0]) if items else {}
             fonts = load_default_font_set()
@@ -114,7 +131,7 @@ class PreviewRenderer:
             elif items:
                 renderer = WeatherRenderer(fonts)
             else:
-                frame = Image.open(BytesIO(self.render([], mode, "pinned", start))).convert("RGB")
+                frame = fallback_frame
             for index in range(90):
                 context = RenderContext(start + timedelta(seconds=index / 30))
                 if mode == "music" and items:
@@ -124,7 +141,9 @@ class PreviewRenderer:
                 atlas.paste(frame.convert("RGB"), (0, index * 32))
             stream = BytesIO()
             atlas.save(stream, format="PNG")
-            return self._remember(key, stream.getvalue())
+            encoded = stream.getvalue()
+            with self._lock:
+                return self._remember(key, encoded)
 
     def render(self, items: list[dict], mode: str, presentation: str, now: datetime, *, row: dict | None = None) -> bytes:
         """Draw through production renderers after asset preparation completes."""
