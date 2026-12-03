@@ -87,12 +87,19 @@ class _Subscriber:
 class DeviceStreamHub:
     """Own per-process sequences, bounded replay, and bounded client queues."""
 
-    def __init__(self, *, queue_size: int = DEFAULT_QUEUE_SIZE, replay_size: int = DEFAULT_REPLAY_SIZE) -> None:
-        if queue_size < 1 or replay_size < 1:
-            raise ValueError("stream queue and replay sizes must be positive")
+    def __init__(
+        self,
+        *,
+        queue_size: int = DEFAULT_QUEUE_SIZE,
+        replay_size: int = DEFAULT_REPLAY_SIZE,
+        max_states: int = 1024,
+    ) -> None:
+        if queue_size < 1 or replay_size < 1 or max_states < 1:
+            raise ValueError("stream queue, replay, and max_states sizes must be positive")
         self.stream_id = uuid4().hex
         self.queue_size = queue_size
         self.replay_size = replay_size
+        self._max_states = int(max_states)
         self._states: dict[str, _TickerStreamState] = {}
         self._subscribers: dict[str, set[_Subscriber]] = {}
         self._generation = 0
@@ -149,6 +156,7 @@ class DeviceStreamHub:
     ) -> tuple[_Subscriber, tuple[OutboundMessage, ...]]:
         """Join one stream and return a snapshot, replay, or ready message."""
         state = self._states.setdefault(ticker_id, _TickerStreamState())
+        self._evict_idle_states(preserve=ticker_id)
         if state.projection != projection:
             self.publish(ticker_id, projection)
         subscriber = _Subscriber(asyncio.Queue(maxsize=self.queue_size))
@@ -170,9 +178,32 @@ class DeviceStreamHub:
         if not clients:
             del self._subscribers[ticker_id]
 
+    def remove_ticker(self, ticker_id: str) -> None:
+        """Delete retained projection and replay state for one deleted ticker."""
+
+        identifier = str(ticker_id).strip()
+        self._states.pop(identifier, None)
+        if not self._subscribers.get(identifier):
+            self._subscribers.pop(identifier, None)
+        with self._dirty_lock:
+            self._dirty_tickers.discard(identifier)
+
+    def _evict_idle_states(self, *, preserve: str | None = None) -> None:
+        """Evict oldest unsubscribed ticker states when total retained states exceed max_states."""
+
+        if len(self._states) <= self._max_states:
+            return
+        for candidate in tuple(self._states):
+            if len(self._states) <= self._max_states:
+                break
+            if candidate == preserve or candidate in self._subscribers:
+                continue
+            self._states.pop(candidate, None)
+
     def publish(self, ticker_id: str, projection: StreamProjection) -> None:
         """Compare prepared sections and publish one immutable message on the event loop."""
         state = self._states.setdefault(ticker_id, _TickerStreamState())
+        self._evict_idle_states(preserve=ticker_id)
         if state.projection == projection:
             return
         current = projection.sections

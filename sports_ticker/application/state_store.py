@@ -84,6 +84,15 @@ class SnapshotStore:
         with self._lock:
             return self._snapshots.get(ticker_id)
 
+    def delete(self, ticker_id: str) -> bool:
+        """Remove current and delayed snapshot state for one deleted ticker."""
+
+        identifier = str(ticker_id).strip()
+        with self._lock:
+            removed_snapshot = self._snapshots.pop(identifier, None) is not None
+            removed_history = self._history.pop(identifier, None) is not None
+            return removed_snapshot or removed_history
+
     def list_snapshots(self) -> tuple[TickerSnapshot, ...]:
         """Return the latest snapshot for every ticker."""
 

@@ -135,7 +135,10 @@ class BackendRuntime:
                 self._wake_event.clear()
                 if self._stop_event.is_set():
                     return
-                self.run_once()
+                try:
+                    self.run_once()
+                except Exception:
+                    pass
                 if self._wait_for_next_pass():
                     return
         finally:

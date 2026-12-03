@@ -48,6 +48,14 @@ class ProviderRecovery:
             state.until = 0.0
             return recovered
 
+    def remove_ticker(self, ticker_id: str) -> None:
+        """Remove all recovery circuit entries owned by a deleted ticker."""
+
+        identifier = str(ticker_id).strip()
+        with self._lock:
+            for key in [item for item in self._circuits if item[1] == identifier]:
+                self._circuits.pop(key, None)
+
     def snapshot(self, now):
         with self._lock:
             result = {}

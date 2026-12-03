@@ -9,12 +9,12 @@ import hashlib
 import inspect
 import time
 from inspect import Parameter, signature
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Executor, Future
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from threading import Lock
+from threading import Lock, RLock
 from typing import Any, Protocol, TypeAlias
 
 from .provider_recovery import ProviderRecovery
@@ -190,6 +190,7 @@ class RefreshScheduler:
         self._pending: dict[str, tuple[Future, dict[str, object]]] = {}
         self._requested: dict[str, set[str]] = {}
         self._request_lock = Lock()
+        self._state_lock = RLock()
         self._wake: Callable[[], None] = lambda: None
 
     def set_wake(self, wake: Callable[[], None]) -> None:
@@ -222,8 +223,6 @@ class RefreshScheduler:
         provider_name = str(name).strip()
         if not provider_name:
             raise ValueError("provider name must not be empty")
-        if provider_name in self._providers:
-            raise ValueError(f"provider already registered: {provider_name}")
         if interval <= 0:
             raise ValueError("provider interval must be positive")
         if not callable(refresh):
@@ -231,18 +230,21 @@ class RefreshScheduler:
         if settings_key is not None and not callable(settings_key):
             raise TypeError("settings_key must be callable")
 
-        now = self._monotonic()
-        wall_now = self._wall_clock()
-        self._providers[provider_name] = _ProviderJob(
-            name=provider_name,
-            interval=float(interval),
-            refresh=refresh,
-            settings_key=settings_key or _all_settings_key,
-            next_due=now,
-            refresh_changed=refresh_changed,
-            refresh_batch=refresh_batch,
-            health=SchedulerHealth(next_due=wall_now),
-        )
+        with self._state_lock:
+            if provider_name in self._providers:
+                raise ValueError(f"provider already registered: {provider_name}")
+            now = self._monotonic()
+            wall_now = self._wall_clock()
+            self._providers[provider_name] = _ProviderJob(
+                name=provider_name,
+                interval=float(interval),
+                refresh=refresh,
+                settings_key=settings_key or _all_settings_key,
+                next_due=now,
+                refresh_changed=refresh_changed,
+                refresh_batch=refresh_batch,
+                health=SchedulerHealth(next_due=wall_now),
+            )
 
     def register_ticker(self, ticker_id: str, settings: SettingsResolver) -> None:
         """Register one ticker and its effective-settings resolver."""
@@ -250,37 +252,47 @@ class RefreshScheduler:
         identifier = str(ticker_id).strip()
         if not identifier:
             raise ValueError("ticker ID must not be empty")
-        if identifier in self._tickers:
-            raise ValueError(f"ticker already registered: {identifier}")
         if not callable(settings):
             raise TypeError("ticker settings resolver must be callable")
-        self._tickers[identifier] = _Ticker(identifier, settings)
+        with self._state_lock:
+            if identifier in self._tickers:
+                raise ValueError(f"ticker already registered: {identifier}")
+            self._tickers[identifier] = _Ticker(identifier, settings)
 
     def unregister_ticker(self, ticker_id: str) -> bool:
         """Remove one ticker and every provider result scoped to that ticker."""
 
         identifier = str(ticker_id).strip()
-        if identifier not in self._tickers:
-            return False
-        del self._tickers[identifier]
-        for name, job in self._providers.items():
-            data_by_ticker = dict(job.data_by_ticker)
-            data_by_ticker.pop(identifier, None)
-            self._providers[name] = replace(job, data_by_ticker=data_by_ticker)
+        with self._state_lock:
+            if identifier not in self._tickers:
+                return False
+            del self._tickers[identifier]
+            for name, job in self._providers.items():
+                data_by_ticker = dict(job.data_by_ticker)
+                data_by_ticker.pop(identifier, None)
+                self._providers[name] = replace(job, data_by_ticker=data_by_ticker)
+            self._last_demand = {
+                name: frozenset(item for item in demand if item != identifier)
+                for name, demand in self._last_demand.items()
+            }
+        self.recovery.remove_ticker(identifier)
         return True
 
     def has_ticker(self, ticker_id: str) -> bool:
         """Return whether the scheduler has one ticker registration."""
 
-        return str(ticker_id).strip() in self._tickers
+        identifier = str(ticker_id).strip()
+        with self._state_lock:
+            return identifier in self._tickers
 
     @property
     def health(self) -> Mapping[str, SchedulerHealth]:
         """Return an immutable health snapshot keyed by provider name."""
 
-        return MappingProxyType(
-            {name: job.health for name, job in self._providers.items()}
-        )
+        with self._state_lock:
+            return MappingProxyType(
+                {name: job.health for name, job in self._providers.items()}
+            )
 
     def recovery_health(self) -> dict:
         """Expose circuit state using the scheduler's own monotonic clock."""
@@ -289,10 +301,12 @@ class RefreshScheduler:
     def get_health(self, name: str) -> SchedulerHealth:
         """Return immutable health for one registered provider."""
 
-        try:
-            return self._providers[str(name).strip()].health
-        except KeyError as error:
-            raise KeyError(f"unknown provider: {name}") from error
+        provider_name = str(name).strip()
+        with self._state_lock:
+            try:
+                return self._providers[provider_name].health
+            except KeyError as error:
+                raise KeyError(f"unknown provider: {name}") from error
 
     def run_due(self, now: float | None = None) -> tuple[str, ...]:
         """Run due jobs once and return ticker IDs published in this pass."""
@@ -309,9 +323,13 @@ class RefreshScheduler:
             for name in requested:
                 del self._requested[name]
         self.last_progress_at = self._monotonic()
+        with self._state_lock:
+            tickers_snapshot = tuple(self._tickers.values())
+            providers_snapshot = dict(self._providers)
+            last_demand = dict(self._last_demand)
         settings_by_ticker: dict[str, DisplaySettings] = {}
         settings_failures: set[str] = set()
-        for ticker in self._tickers.values():
+        for ticker in tickers_snapshot:
             try:
                 settings_by_ticker[ticker.ticker_id] = normalize_settings(
                     ticker.settings(ticker.ticker_id)
@@ -334,19 +352,19 @@ class RefreshScheduler:
             return settings_key_cache[cache_key]
 
         wall_now = self._wall_clock()
-        active_by_name = self._provider_demand(tuple(self._providers), settings_by_ticker, wall_now)
+        active_by_name = self._provider_demand(tuple(providers_snapshot), settings_by_ticker, wall_now)
         due_by_name = {
             job.name: job
-            for job in self._providers.values()
+            for job in providers_snapshot.values()
             if current >= job.next_due
             and job.name not in self._pending
         }
-        for job in self._providers.values():
+        for job in providers_snapshot.values():
             if job.name in self._pending:
                 continue
             if job.name in requested or job.name in completed:
                 due_by_name[job.name] = job
-            if active_by_name[job.name] - self._last_demand.get(job.name, frozenset()):
+            if active_by_name[job.name] - last_demand.get(job.name, frozenset()):
                 due_by_name[job.name] = job
             for ticker_id, settings in settings_by_ticker.items():
                 if ticker_id not in active_by_name[job.name]:
@@ -356,7 +374,8 @@ class RefreshScheduler:
                     due_by_name[job.name] = job
                 elif cached is not None and cached.settings_key != settings_key_for(job, ticker_id, settings):
                     due_by_name[job.name] = job
-        self._last_demand = active_by_name
+        with self._state_lock:
+            self._last_demand = dict(active_by_name)
         due = tuple(due_by_name.values())
         if not due:
             return ()
@@ -384,13 +403,25 @@ class RefreshScheduler:
                         if self.recovery.permitted(job.name, ticker_id, settings_key_for(job, ticker_id, settings), current)}
                 selected = {ticker_id: selected[ticker_id] for ticker_id in keys}
                 if not selected:
-                    self._providers[job.name] = updated
+                    with self._state_lock:
+                        self._providers[job.name] = replace(
+                            updated,
+                            data_by_ticker={
+                                tid: val for tid, val in updated.data_by_ticker.items() if tid in self._tickers
+                            },
+                        )
                     continue
                 refresh = job.refresh_changed if changed_only and job.refresh_changed is not None else job.refresh
                 future = self._executor.submit(_read_provider_batch, refresh, selected,
                                                batch=job.refresh_batch, live_only=changed_only)
                 self._pending[job.name] = (future, keys)
-                self._providers[job.name] = updated
+                with self._state_lock:
+                    self._providers[job.name] = replace(
+                        updated,
+                        data_by_ticker={
+                            tid: val for tid, val in updated.data_by_ticker.items() if tid in self._tickers
+                        },
+                    )
                 future.add_done_callback(lambda done: self._wake())
                 continue
             data_by_ticker = dict(job.data_by_ticker)
@@ -483,15 +514,21 @@ class RefreshScheduler:
                     next_due=wall_due,
                     consecutive_failures=0,
                 )
-            self._providers[job.name] = replace(
-                updated,
-                data_by_ticker=data_by_ticker,
-                health=replace(health, refresh_calls=job.health.refresh_calls + attempted,
-                               paused_refreshes=job.health.paused_refreshes + skipped),
-            )
+            with self._state_lock:
+                active_ids = set(self._tickers)
+                filtered_data = {tid: val for tid, val in data_by_ticker.items() if tid in active_ids}
+                self._providers[job.name] = replace(
+                    updated,
+                    data_by_ticker=filtered_data,
+                    health=replace(health, refresh_calls=job.health.refresh_calls + attempted,
+                                   paused_refreshes=job.health.paused_refreshes + skipped),
+                )
 
+        with self._state_lock:
+            publish_tickers = tuple(self._tickers.values())
+            providers_after = dict(self._providers)
         published: list[str] = []
-        for ticker in self._tickers.values():
+        for ticker in publish_tickers:
             ticker_id = ticker.ticker_id
             if ticker_id not in publish_targets:
                 continue
@@ -500,7 +537,7 @@ class RefreshScheduler:
                 continue
 
             provider_data: dict[str, object] = {}
-            for name, job in self._providers.items():
+            for name, job in providers_after.items():
                 cached = job.data_by_ticker.get(ticker_id)
                 if cached is None:
                     continue
@@ -523,7 +560,8 @@ class RefreshScheduler:
                 if not ok:
                     raise RuntimeError(error or "snapshot refresh failed")
             except Exception as error:
-                self._record_refresh_failure(due, error)
+                failed_providers = tuple(provider_data) if provider_data else tuple(job.name for job in due)
+                self._record_refresh_failure(failed_providers, error)
             else:
                 published.append(ticker_id)
 
@@ -531,23 +569,25 @@ class RefreshScheduler:
 
     def _record_refresh_failure(
         self,
-        due: tuple[_ProviderJob, ...],
+        targets: Iterable[str],
         error: Exception,
     ) -> None:
-        """Record a full-snapshot failure against each job in this pass."""
+        """Record a full-snapshot failure against affected provider jobs."""
 
         message = _error_text(error)
-        for original in due:
-            current = self._providers[original.name]
-            self._providers[original.name] = replace(
-                current,
-                health=SchedulerHealth(
-                    last_success=current.health.last_success,
-                    last_error=message,
-                    next_due=current.health.next_due,
-                    consecutive_failures=current.health.consecutive_failures + 1,
-                ),
-            )
+        with self._state_lock:
+            for name in targets:
+                current = self._providers.get(name)
+                if current is None:
+                    continue
+                self._providers[name] = replace(
+                    current,
+                    health=replace(
+                        current.health,
+                        last_error=message,
+                        consecutive_failures=current.health.consecutive_failures + 1,
+                    ),
+                )
 
     def close(self) -> None:
         """Close the refresh service and its owned providers."""

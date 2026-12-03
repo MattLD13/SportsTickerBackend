@@ -36,10 +36,16 @@ class BackendASGI:
             add_listener = getattr(self._snapshot_store, "add_change_listener", None)
             if callable(add_listener):
                 add_listener(self._snapshot_listener)
+        self._backend_application = self.flask_app.extensions.get("sports_ticker.backend_application")
+        self._delete_listener = self._stream_hub.remove_ticker
+        if self._backend_application is not None:
+            add_delete_listener = getattr(self._backend_application, "add_delete_listener", None)
+            if callable(add_delete_listener):
+                add_delete_listener(self._delete_listener)
 
         @self.flask_app.after_request
         def notify_streams_after_mutation(response):
-            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            if request.method not in {"GET", "HEAD", "OPTIONS"} and 200 <= response.status_code < 300:
                 view_args = request.view_args or {}
                 ticker_id = view_args.get("ticker_id") or view_args.get("device_id")
                 if not ticker_id:
@@ -99,6 +105,7 @@ class BackendASGI:
             if message["type"] != "lifespan.shutdown":
                 raise ValueError("backend lifespan requires shutdown")
             try:
+                await self._stop_stream_projector()
                 await self._stop_runtime()
             except Exception as exc:
                 await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
@@ -111,6 +118,10 @@ class BackendASGI:
                 remove_listener = getattr(self._snapshot_store, "remove_change_listener", None)
                 if callable(remove_listener):
                     remove_listener(self._snapshot_listener)
+            if self._backend_application is not None:
+                remove_delete_listener = getattr(self._backend_application, "remove_delete_listener", None)
+                if callable(remove_delete_listener):
+                    remove_delete_listener(self._delete_listener)
 
     async def _stop_stream_projector(self) -> None:
         stop, self._stream_stop = self._stream_stop, None
@@ -181,13 +192,15 @@ class BackendASGI:
             receive_task = asyncio.create_task(receive())
             queue_task = asyncio.create_task(subscriber.queue.get())
             while True:
-                if not await asyncio.to_thread(application.authorize_device, ticker_id, token):
-                    await send({"type": "websocket.close", "code": 4403})
-                    return
                 done, _ = await asyncio.wait(
                     {receive_task, queue_task},
                     return_when=asyncio.FIRST_COMPLETED, timeout=5,
                 )
+                if not done:
+                    if not await asyncio.to_thread(application.authorize_device, ticker_id, token):
+                        await send({"type": "websocket.close", "code": 4403})
+                        return
+                    continue
                 if receive_task in done:
                     incoming = receive_task.result()
                     if incoming.get("type") == "websocket.disconnect":

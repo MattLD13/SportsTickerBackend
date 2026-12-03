@@ -65,6 +65,7 @@ class BackendApplication:
         self._pairing_refresh_lock = Lock()
         self._closed = False
         self._owned_resources = list(owned_resources)
+        self._delete_listeners: set[Callable[[str], None]] = set()
         self.schedule_service = schedule_service or ScheduleService(
             repository,
             snapshot_store,
@@ -373,12 +374,36 @@ class BackendApplication:
         updated.update(location)
         return updated
 
-    def delete_ticker(self, ticker_id: str) -> bool:
-        """Delete one configured ticker."""
+    def add_delete_listener(self, listener: Callable[[str], None]) -> None:
+        """Register one callback invoked after a ticker is deleted."""
 
-        deleted = self.repository.delete_ticker(ticker_id)
-        if deleted and self.scheduler is not None:
-            self.scheduler.unregister_ticker(ticker_id)
+        if not callable(listener):
+            raise TypeError("delete listener must be callable")
+        with self._close_lock:
+            self._delete_listeners.add(listener)
+
+    def remove_delete_listener(self, listener: Callable[[str], None]) -> None:
+        """Remove one registered ticker deletion callback."""
+
+        with self._close_lock:
+            self._delete_listeners.discard(listener)
+
+    def delete_ticker(self, ticker_id: str) -> bool:
+        """Delete one configured ticker and clear its runtime state."""
+
+        identifier = str(ticker_id).strip()
+        deleted = self.repository.delete_ticker(identifier)
+        if deleted:
+            self.snapshot_store.delete(identifier)
+            if self.scheduler is not None:
+                self.scheduler.unregister_ticker(identifier)
+            with self._close_lock:
+                listeners = tuple(self._delete_listeners)
+            for listener in listeners:
+                try:
+                    listener(identifier)
+                except Exception:
+                    continue
         return deleted
 
     def _register_scheduler_ticker(self, ticker_id: str) -> None:
@@ -502,7 +527,6 @@ class BackendApplication:
             )
             if delayed_snapshot is not None:
                 snapshot = delayed_snapshot
-        self.event_service.remove_expired()
         data = project_data_v2(
             replace(snapshot, effective_settings=effective_settings),
             self.provider_health(),

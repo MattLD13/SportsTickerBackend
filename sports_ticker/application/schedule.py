@@ -271,13 +271,15 @@ class ScheduleService:
             for mode in allowed_modes
             if str(mode).strip()
         }
-        block = self._active_block(identifier, local)
+        blocks = self._repository.list_ticker_schedule_blocks(identifier)
+        conditions = self._repository.list_ticker_schedule_conditions(identifier)
+        block = self._active_block(identifier, local, blocks=blocks)
         block_supported = block is not None and (
             not supported or block.mode in supported
         )
         scheduled = _with_block(settings, block) if block_supported and block else settings
         live_games = self.live_game_count(identifier)
-        condition = self._active_condition(identifier, live_games, scheduled)
+        condition = self._active_condition(identifier, live_games, scheduled, conditions=conditions)
         override_expires_at = self._repository.schedule_override_expires_at(
             identifier,
             now=current_timestamp,
@@ -299,10 +301,10 @@ class ScheduleService:
         status: dict[str, object] = {
             "has_enabled_rules": any(
                 rule.enabled and (not supported or rule.mode in supported)
-                for rule in self._repository.list_ticker_schedule_blocks(identifier)
+                for rule in blocks
             ) or (
                 (not supported or "sports" in supported)
-                and any(rule.enabled for rule in self._repository.list_ticker_schedule_conditions(identifier))
+                and any(rule.enabled for rule in conditions)
             ),
             "active": source in {"time", "condition"},
             "override": override,
@@ -400,13 +402,20 @@ class ScheduleService:
             raise TickerNotFoundError(identifier)
         return identifier
 
-    def _active_block(self, ticker_id: str, local: datetime) -> ScheduleBlock | None:
+    def _active_block(
+        self,
+        ticker_id: str,
+        local: datetime,
+        *,
+        blocks: tuple[ScheduleBlock, ...] | None = None,
+    ) -> ScheduleBlock | None:
         """Select the latest updated enabled block that contains the local weekly minute."""
 
         minute = local.hour * 60 + local.minute
+        source_blocks = self._repository.list_ticker_schedule_blocks(ticker_id) if blocks is None else blocks
         candidates = [
             block
-            for block in self._repository.list_ticker_schedule_blocks(ticker_id)
+            for block in source_blocks
             if block.enabled
             and local.weekday() in block.days_of_week
             and block.start_minute <= minute < block.end_minute
@@ -418,14 +427,21 @@ class ScheduleService:
         ticker_id: str,
         live_games: int,
         settings: DisplaySettings,
+        *,
+        conditions: tuple[ScheduleCondition, ...] | None = None,
     ) -> ScheduleCondition | None:
         """Select a live-game condition only while scheduled sports mode can switch to live sports."""
 
         if settings.mode != "sports" or settings.sports_filter == "live":
             return None
+        source_conditions = (
+            self._repository.list_ticker_schedule_conditions(ticker_id)
+            if conditions is None
+            else conditions
+        )
         candidates = [
             condition
-            for condition in self._repository.list_ticker_schedule_conditions(ticker_id)
+            for condition in source_conditions
             if condition.enabled
             and condition.when_mode == "sports"
             and (not condition.ignore_pinned or settings.sports_presentation != "pinned")
@@ -461,12 +477,9 @@ class ScheduleService:
 
         current = _utc_datetime(now)
         local = _local_datetime(current, settings.timezone)
-        blocks = tuple(
-            block
-            for block in self._repository.list_ticker_schedule_blocks(ticker_id)
-            if block.enabled
-        )
-        active = self._active_block(ticker_id, local)
+        all_blocks = self._repository.list_ticker_schedule_blocks(ticker_id)
+        blocks = tuple(block for block in all_blocks if block.enabled)
+        active = self._active_block(ticker_id, local, blocks=all_blocks)
         if active is not None:
             end_date = local.date()
             if active.end_minute == 1440:
