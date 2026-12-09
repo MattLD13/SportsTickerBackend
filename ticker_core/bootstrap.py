@@ -13,6 +13,7 @@ from .features.golf import GolfRenderer
 from .features.music import MusicRenderer
 from .features.racing import RacingRenderer
 from .features.sports import SportsRenderer
+from .features.retro import RETRO_FAMILIES, RetroNews, RetroRenderer, RetroScoreAlerts
 from .features.throwback import (
     THROWBACK_FAMILIES,
     ThrowbackNews,
@@ -76,6 +77,9 @@ def create_default_content_catalog(assets: object) -> ContentRendererCatalog:
     throwback = ThrowbackRenderer(load_throwback_fonts(), sports_logos, logos)
     for family in THROWBACK_FAMILIES:
         catalog.register(family, throwback, style="throwback")
+    retro = RetroRenderer(sports_logos, logos)
+    for family in RETRO_FAMILIES:
+        catalog.register(family, retro, style="retro")
     return catalog
 
 
@@ -105,8 +109,11 @@ def create_default_frame_builder(
         NewsBannerRenderer(fonts),
         viewport,
         geometry=geometry,
-        throwback_alerts=ThrowbackScoreAlerts(load_throwback_fonts(), LogoAssetView(assets)),
-        throwback_news=ThrowbackNews(load_throwback_fonts()),
+        styled_alerts={
+            "throwback": ThrowbackScoreAlerts(load_throwback_fonts(), LogoAssetView(assets)),
+            "retro": RetroScoreAlerts(LogoAssetView(assets)),
+        },
+        styled_news={"throwback": ThrowbackNews(load_throwback_fonts()), "retro": RetroNews()},
     ), viewport
 
 

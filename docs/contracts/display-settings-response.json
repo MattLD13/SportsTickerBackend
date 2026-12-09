@@ -73,7 +73,8 @@
     "display_style": {
       "enum": [
         "modern",
-        "throwback"
+        "throwback",
+        "retro"
       ]
     },
     "scroll_speed": {

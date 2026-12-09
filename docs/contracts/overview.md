@@ -62,10 +62,12 @@ The server trims symbols, converts them to uppercase, and removes duplicates.
 Custom stocks use the shared quote cache and retain their saved order.
 The controller shares symbols as text. Pasting shared symbols copies them into the custom list of another ticker.
 
-The data response `settings.display_style` is `modern` or `throwback`. Clients do not write this field.
+The data response `settings.display_style` is `modern`, `throwback`, or `retro`. Clients do not write this field.
 `DisplaySettings.display_style` owns the rule. A live delay of exactly 15 seconds selects `throwback`.
+A live delay of exactly 30 seconds selects `retro`.
 Six draws `throwback` content, alerts, and news in the original 64-pixel card style.
-The live delay continues to apply in the throwback style.
+Six draws `retro` content, alerts, and news as a green phosphor terminal with color team sprites.
+The live delay continues to apply in each style.
 
 `meta.schedule.live_games` counts fresh visible live sports records in this ticker's snapshot.
 It excludes other tickers and deduplicates game identifiers.

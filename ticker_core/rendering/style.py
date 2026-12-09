@@ -48,11 +48,20 @@ def pane_divider_colors(stages: Iterable[object], default=INACTIVE) -> list[tupl
     return colors
 
 
+def style_divider_color(style: object) -> tuple[int, int, int]:
+    """Return the default pane rule color: black for throwback and dim phosphor for retro."""
+    if style == "throwback":
+        return BACKGROUND
+    if style == "retro":
+        return (12, 72, 28)
+    return INACTIVE
+
+
 def scene_divider_colors(scenes: Iterable[Mapping[str, object] | None]) -> list[tuple[int, int, int]]:
-    """Color pane boundaries for scenes, with black gaps between throwback cards."""
+    """Color pane boundaries for scenes in the default rule color of their display style."""
     scenes = tuple(scenes)
-    throwback = any(scene is not None and scene.get("display_style") == "throwback" for scene in scenes)
+    style = next((scene.get("display_style") for scene in scenes if scene is not None), "modern")
     return pane_divider_colors(
         (scene.get("competition_stage") if scene is not None else None for scene in scenes),
-        BACKGROUND if throwback else INACTIVE,
+        style_divider_color(style),
     )

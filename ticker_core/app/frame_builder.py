@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import lru_cache
 import json
 from typing import Any, Protocol
 
@@ -56,8 +57,8 @@ class FrameBuilder:
         connection_status: ConnectionLostOverlay | None = None,
         geometry: FrameGeometry | None = None,
         *,
-        throwback_alerts: AlertSource | None = None,
-        throwback_news: NewsSource | None = None,
+        styled_alerts: Mapping[str, AlertSource] | None = None,
+        styled_news: Mapping[str, NewsSource] | None = None,
     ) -> None:
         self._catalog = catalog
         self._utility = utility
@@ -66,8 +67,8 @@ class FrameBuilder:
         self._viewport = viewport
         self._connection_status = connection_status or ConnectionLostOverlay()
         self._geometry = geometry or FrameGeometry()
-        self._throwback_alerts = throwback_alerts
-        self._throwback_news = throwback_news
+        self._styled_alerts = dict(styled_alerts or {})
+        self._styled_news = dict(styled_news or {})
         self._last_base: Image.Image | None = None
         self._cached_content: Content | None = None
         self._cached_content_mapping: dict[str, Any] | None = None
@@ -142,8 +143,8 @@ class FrameBuilder:
             )
         elif decision.kind == FrameKind.SCROLL:
             frame = self._scroll_frame(decision)
-        elif decision.display_style == "throwback":
-            frame = self._render_content(context, _THROWBACK_EMPTY, decision.mode, 0.0)
+        elif decision.display_style != "modern":
+            frame = self._render_content(context, _styled_empty(decision.display_style), decision.mode, 0.0)
         else:
             frame = self._utility.empty(context)
         frame = self._panel_frame(frame)
@@ -165,19 +166,21 @@ class FrameBuilder:
 
     def _alerts(self, decision: FrameDecision) -> AlertSource:
         """Return the score alert renderer of the decision display style."""
-        if decision.display_style != "throwback":
+        if decision.display_style == "modern":
             return self._score_alerts
-        if self._throwback_alerts is None:
-            raise ValueError("The frame builder has no throwback score alert renderer.")
-        return self._throwback_alerts
+        renderer = self._styled_alerts.get(decision.display_style)
+        if renderer is None:
+            raise ValueError(f"The frame builder has no {decision.display_style} score alert renderer.")
+        return renderer
 
     def _news(self, decision: FrameDecision) -> NewsSource:
         """Return the news renderer of the decision display style."""
-        if decision.display_style != "throwback":
+        if decision.display_style == "modern":
             return self._news_banners
-        if self._throwback_news is None:
-            raise ValueError("The frame builder has no throwback news renderer.")
-        return self._throwback_news
+        renderer = self._styled_news.get(decision.display_style)
+        if renderer is None:
+            raise ValueError(f"The frame builder has no {decision.display_style} news renderer.")
+        return renderer
 
     def _panel_frame(self, frame: Image.Image) -> Image.Image:
         """Return one RGB frame before an overlay composes over it."""
@@ -216,7 +219,10 @@ class FrameBuilder:
         return self._viewport.frame(offset, width=self._geometry.width, height=self._geometry.height)
 
 
-_THROWBACK_EMPTY = Content("throwback-empty", "empty", "", {"no_games": True, "display_style": "throwback"})
+@lru_cache(maxsize=None)
+def _styled_empty(style: str) -> Content:
+    """Return the empty scene that the catalog draws in one display style."""
+    return Content(f"{style}-empty", "empty", "", {"no_games": True, "display_style": style})
 
 
 def _content_mapping(content: Content) -> dict[str, Any]:

@@ -41,10 +41,12 @@ Golf and racing are sports content. A pinned sports item uses `sports_presentati
 
 Tracked visitor flights use `flights`. Airport activity uses `airports`. Alerts compose over the active mode.
 
-## Throwback style
+## Display styles
 
 The server sends `settings.display_style`. A live delay of exactly 15 seconds selects `throwback`.
-The runtime adds `display_style: throwback` to each selected content item and to each frame decision.
+A live delay of exactly 30 seconds selects `retro`. Other delays select `modern`.
+The runtime adds the style to each selected content item and to each frame decision.
+The frame builder selects score alert and news renderers for each style. A missing overlay renderer is an error.
 The catalog selects a renderer for each display style and content family. A missing renderer is an error.
 
 `features/throwback/` draws every family in the style of the original December 2025 controller.
@@ -52,6 +54,15 @@ Scrolling content uses 64 pixel cards with DejaVu Sans fonts and black gaps. Pla
 Weather and clock keep the original 128 pixel layouts. Other static scenes use the same fonts and colors.
 Score alerts and news slide in 32 steps of 0.04 seconds, as original page changes did.
 Pairing, update, Wi-Fi setup, offline, and connection-loss screens keep the modern style.
+
+`features/retro/` draws every family as an 80s green phosphor terminal.
+All text uses one 5x7 cell font on a 6x8 pixel grid, so a full screen has 64 columns and 4 rows.
+Scrolling content uses 96 pixel cards with an inverse video header and dim phosphor rules between cards.
+Amber marks warnings, such as a red zone, a power play, a delay, or a falling price.
+Team logos, covers, and weather icons become blocky sprites in the 64 color EGA palette.
+Every surface gets scanlines. Full screens show a prompt and a blinking block cursor.
+A score alert closes the old frame like a CRT that powers off, opens the alert, and types its text.
+News types into a 192 pixel window on the left and clears from the bottom row.
 
 ## Asset cache
 

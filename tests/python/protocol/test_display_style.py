@@ -15,11 +15,14 @@ pytestmark = pytest.mark.critical
 @pytest.mark.parametrize("mode,seconds,expected", [
     (True, 15, "throwback"),
     (True, 15.0, "throwback"),
-    (True, 30, "modern"),
+    (True, 30, "retro"),
+    (True, 30.0, "retro"),
     (True, 45, "modern"),
+    (True, 20, "modern"),
     (False, 15, "modern"),
+    (False, 30, "modern"),
 ])
-def test_a_fifteen_second_live_delay_selects_the_throwback_style(mode, seconds, expected):
+def test_a_style_live_delay_selects_its_display_style(mode, seconds, expected):
     settings = DisplaySettings(live_delay_mode=mode, live_delay_seconds=seconds)
     assert settings.display_style == expected
 

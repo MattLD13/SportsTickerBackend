@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 from ticker_core.features.sports.ads import compose_april_fools_ads, is_hardware_ad
+from ticker_core.protocol.model import DISPLAY_STYLES
 
 from .model import (
     Content,
@@ -790,7 +791,7 @@ def _styled(item: Content, display_style: str) -> Content:
 def _display_style(value: object) -> str:
     """Validate the server display style at the runtime boundary."""
     style = str(value).strip().lower()
-    if style not in {"modern", "throwback"}:
+    if style not in DISPLAY_STYLES:
         raise ValueError(f"Unsupported display style {style!r}.")
     return style
 

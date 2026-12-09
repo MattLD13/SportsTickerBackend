@@ -37,9 +37,9 @@ DISPLAY_MODES: tuple[str, ...] = (
 
 SPORTS_PRESENTATIONS: tuple[str, ...] = ("rotation", "pinned")
 SPORTS_FILTERS: tuple[str, ...] = ("all", "live", "my_teams")
-DISPLAY_STYLES: tuple[str, ...] = ("modern", "throwback")
-# A live delay of exactly this many seconds selects the throwback display style.
-THROWBACK_LIVE_DELAY_SECONDS = 15.0
+DISPLAY_STYLES: tuple[str, ...] = ("modern", "throwback", "retro")
+# A live delay of exactly one of these values selects its display style.
+STYLE_LIVE_DELAY_SECONDS: Mapping[float, str] = MappingProxyType({15.0: "throwback", 30.0: "retro"})
 
 
 
@@ -194,9 +194,9 @@ class DisplaySettings:
     def display_style(self) -> str:
         """Return the derived display style that every display client must use."""
 
-        if self.live_delay_mode and self.live_delay_seconds == THROWBACK_LIVE_DELAY_SECONDS:
-            return "throwback"
-        return "modern"
+        if not self.live_delay_mode:
+            return "modern"
+        return STYLE_LIVE_DELAY_SECONDS.get(self.live_delay_seconds, "modern")
 
 
 def _finite_float(

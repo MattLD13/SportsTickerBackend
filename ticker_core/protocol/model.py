@@ -30,7 +30,7 @@ _CONTENT_FAMILY_ORDER = {
 }
 
 
-DISPLAY_STYLES = frozenset({"modern", "throwback"})
+DISPLAY_STYLES = frozenset({"modern", "throwback", "retro"})
 
 
 class PayloadValidationError(ValueError):
@@ -297,7 +297,7 @@ class TickerSettings:
         style = _string(data.get("display_style"), "settings.display_style", default="modern")
         assert mode is not None and presentation is not None and pinned is not None and style is not None
         if style not in DISPLAY_STYLES:
-            raise PayloadValidationError("settings.display_style must be modern or throwback")
+            raise PayloadValidationError("settings.display_style must be modern, throwback, or retro")
         return cls(
             mode=mode.strip().lower() or "sports",
             sports_presentation=presentation.strip().lower() or "rotation",
