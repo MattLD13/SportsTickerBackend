@@ -20,7 +20,7 @@ from ticker_core.context import RenderContext
 from ticker_core.rendering import ContentRendererCatalog, ContentScene
 from ticker_core.rendering.catalog import content_family
 from ticker_core.rendering.strip import compose_pane_strip
-from ticker_core.rendering.style import pane_divider_colors
+from ticker_core.rendering.style import scene_divider_colors
 from ticker_core.rendering.values import plain_mapping as _plain_mapping
 from ticker_core.platform.affinity import pin_to_cpu
 from ticker_core.runtime import Content, StripLayout, StripSegment
@@ -719,7 +719,7 @@ def _patch_tiled_strip(
     changed: set[str],
 ) -> int:
     """Replace changed pixels and adjacent dividers in every tiled copy."""
-    colors = pane_divider_colors(surfaces[segment.item_id].scene.get("competition_stage") for segment in layout.segments)
+    colors = scene_divider_colors(surfaces[segment.item_id].scene for segment in layout.segments)
     offsets, start = [], 0
     for segment in layout.segments:
         offsets.append(start)
@@ -754,8 +754,8 @@ def _compose_tiled_strip(
     pane_strip = compose_pane_strip(
         ((surfaces[segment.item_id].image if segment.item_id in surfaces else None, segment.width) for segment in layout.segments),
         height,
-        divider_colors=pane_divider_colors(
-            surfaces[segment.item_id].scene.get("competition_stage") if segment.item_id in surfaces else None
+        divider_colors=scene_divider_colors(
+            surfaces[segment.item_id].scene if segment.item_id in surfaces else None
             for segment in layout.segments
         ),
     )

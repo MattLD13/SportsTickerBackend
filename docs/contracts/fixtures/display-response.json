@@ -69,6 +69,7 @@
     "inverted": false,
     "live_delay_mode": false,
     "live_delay_seconds": 45.0,
+    "display_style": "modern",
     "mode": "pairing",
     "my_teams": [],
     "pinned_content_id": "",

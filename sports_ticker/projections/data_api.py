@@ -128,6 +128,7 @@ def _settings_value(settings: DisplaySettings) -> dict[str, Any]:
         "track_guest_name": settings.track_guest_name,
         "live_delay_mode": settings.live_delay_mode,
         "live_delay_seconds": settings.live_delay_seconds,
+        "display_style": settings.display_style,
         "scroll_seamless": settings.scroll_seamless,
         "scroll_speed": settings.scroll_speed,
         "score_alerts": settings.score_alerts,

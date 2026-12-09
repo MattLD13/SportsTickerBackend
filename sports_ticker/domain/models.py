@@ -37,6 +37,9 @@ DISPLAY_MODES: tuple[str, ...] = (
 
 SPORTS_PRESENTATIONS: tuple[str, ...] = ("rotation", "pinned")
 SPORTS_FILTERS: tuple[str, ...] = ("all", "live", "my_teams")
+DISPLAY_STYLES: tuple[str, ...] = ("modern", "throwback")
+# A live delay of exactly this many seconds selects the throwback display style.
+THROWBACK_LIVE_DELAY_SECONDS = 15.0
 
 
 
@@ -186,6 +189,14 @@ class DisplaySettings:
             _finite_float(self.scroll_speed, "scroll_speed", maximum=10.0, strictly_positive=True),
         )
         object.__setattr__(self, "score_alerts", bool(self.score_alerts))
+
+    @property
+    def display_style(self) -> str:
+        """Return the derived display style that every display client must use."""
+
+        if self.live_delay_mode and self.live_delay_seconds == THROWBACK_LIVE_DELAY_SECONDS:
+            return "throwback"
+        return "modern"
 
 
 def _finite_float(

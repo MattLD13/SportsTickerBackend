@@ -27,6 +27,7 @@
     "track_guest_name": "",
     "live_delay_mode": false,
     "live_delay_seconds": 45.0,
+    "display_style": "modern",
     "scroll_seamless": true,
     "scroll_speed": 0.03,
     "score_alerts": true

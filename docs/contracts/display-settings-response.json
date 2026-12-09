@@ -70,6 +70,12 @@
     "live_delay_seconds": {
       "type": "number"
     },
+    "display_style": {
+      "enum": [
+        "modern",
+        "throwback"
+      ]
+    },
     "scroll_speed": {
       "type": "number"
     },

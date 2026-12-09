@@ -101,8 +101,31 @@ def classify_content(
     *,
     sports_presentation: str = "rotation",
     pinned_content_id: str = "",
+    display_style: str = "modern",
 ) -> ContentClassification:
-    """Classify content for one canonical app mode."""
+    """Classify content for one canonical app mode and its server display style."""
+    classification = _classify_content(
+        items,
+        mode,
+        sports_presentation=sports_presentation,
+        pinned_content_id=pinned_content_id,
+    )
+    if display_style == "modern":
+        return classification
+    return ContentClassification(
+        tuple(_styled(item, display_style) for item in classification.scrolling),
+        tuple(_styled(item, display_style) for item in classification.static),
+    )
+
+
+def _classify_content(
+    items: tuple[Content, ...] | tuple[object, ...],
+    mode: str,
+    *,
+    sports_presentation: str,
+    pinned_content_id: str,
+) -> ContentClassification:
+    """Select scrolling and static content for one canonical app mode."""
     selected_mode = _canonical_mode(mode)
     normalized = tuple(
         entry if isinstance(entry, Content) else _content(entry)
@@ -208,6 +231,7 @@ class TickerRuntime:
         self._source_content: tuple[Content, ...] = ()
         self._sports_presentation = "rotation"
         self._pinned_content_id = ""
+        self._display_style = "modern"
         self._hardware_content_date: date | None = None
         self._classification = ContentClassification((), ())
         self._mode = "sports"
@@ -273,6 +297,7 @@ class TickerRuntime:
                 self._mode,
                 sports_presentation=self._sports_presentation,
                 pinned_content_id=self._pinned_content_id,
+                display_style=self._display_style,
             )
         self._clear_strip()
 
@@ -370,6 +395,7 @@ class TickerRuntime:
             self._mode_override = None
         self._sports_presentation = str(_value(settings, "sports_presentation", "rotation")).lower()
         self._pinned_content_id = str(_value(settings, "pinned_content_id", ""))
+        self._display_style = _display_style(_value(settings, "display_style", "modern"))
         self._source_content = tuple(item for item in content if not is_hardware_ad(item))
         local_now = self._wall_clock()
         content = compose_april_fools_ads(
@@ -403,6 +429,7 @@ class TickerRuntime:
             self._mode,
             sports_presentation=self._sports_presentation,
             pinned_content_id=self._pinned_content_id,
+            display_style=self._display_style,
         )
         self._classification = classification
         preserve_pinned_animation = (
@@ -468,6 +495,7 @@ class TickerRuntime:
             self._mode,
             sports_presentation=self._sports_presentation,
             pinned_content_id=self._pinned_content_id,
+            display_style=self._display_style,
         )
         self._clear_strip()
         return True
@@ -634,6 +662,7 @@ class TickerRuntime:
             stale_for=max(0.0, self._monotonic() - snapshot.source_received_at) if snapshot else 0.0,
             connection_lost=self._disconnected_at is not None,
             disconnected_for=max(0.0, self._monotonic() - self._disconnected_at) if self._disconnected_at is not None else 0.0,
+            display_style=self._display_style,
             **values,
         )
 
@@ -748,6 +777,22 @@ def _pinned_sports(item: Content) -> Content:
     data = dict(item.data)
     data["sports_presentation"] = "pinned"
     return Content(item.id, item.type, item.sport, frozen_mapping(data), item.is_shown)
+
+
+def _styled(item: Content, display_style: str) -> Content:
+    """Mark one selected item for the renderer family of the server display style."""
+
+    data = dict(item.data)
+    data["display_style"] = display_style
+    return Content(item.id, item.type, item.sport, frozen_mapping(data), item.is_shown)
+
+
+def _display_style(value: object) -> str:
+    """Validate the server display style at the runtime boundary."""
+    style = str(value).strip().lower()
+    if style not in {"modern", "throwback"}:
+        raise ValueError(f"Unsupported display style {style!r}.")
+    return style
 
 
 def _is_pinned_content(item: Content) -> bool:

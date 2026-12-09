@@ -1,6 +1,6 @@
 """Own shared LED colors for the main ticker and generated Mini drawing data."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 BACKGROUND = (0, 0, 0)
 HEADER_RULE = (55, 76, 130)
@@ -37,12 +37,22 @@ def sports_rule_color(stage: object, default=HEADER_RULE):
     return FINALS_RULE if stage == 2 else PLAYOFF_RULE if stage == 1 else default
 
 
-def pane_divider_colors(stages: Iterable[object]) -> list[tuple[int, int, int]]:
+def pane_divider_colors(stages: Iterable[object], default=INACTIVE) -> list[tuple[int, int, int]]:
     """Color both pane boundaries and give finals priority at a shared boundary."""
     stages = tuple(stages)
     colors = []
     for index, stage in enumerate(stages):
         adjacent = (stages[index - 1], stage)
         selected = max(value if type(value) is int and value in (0, 1, 2) else 0 for value in adjacent)
-        colors.append(sports_rule_color(selected, INACTIVE))
+        colors.append(sports_rule_color(selected, default))
     return colors
+
+
+def scene_divider_colors(scenes: Iterable[Mapping[str, object] | None]) -> list[tuple[int, int, int]]:
+    """Color pane boundaries for scenes, with black gaps between throwback cards."""
+    scenes = tuple(scenes)
+    throwback = any(scene is not None and scene.get("display_style") == "throwback" for scene in scenes)
+    return pane_divider_colors(
+        (scene.get("competition_stage") if scene is not None else None for scene in scenes),
+        BACKGROUND if throwback else INACTIVE,
+    )

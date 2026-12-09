@@ -41,6 +41,18 @@ Golf and racing are sports content. A pinned sports item uses `sports_presentati
 
 Tracked visitor flights use `flights`. Airport activity uses `airports`. Alerts compose over the active mode.
 
+## Throwback style
+
+The server sends `settings.display_style`. A live delay of exactly 15 seconds selects `throwback`.
+The runtime adds `display_style: throwback` to each selected content item and to each frame decision.
+The catalog selects a renderer for each display style and content family. A missing renderer is an error.
+
+`features/throwback/` draws every family in the style of the original December 2025 controller.
+Scrolling content uses 64 pixel cards with DejaVu Sans fonts and black gaps. Playoff and finals rules keep their colors.
+Weather and clock keep the original 128 pixel layouts. Other static scenes use the same fonts and colors.
+Score alerts and news slide in 32 steps of 0.04 seconds, as original page changes did.
+Pairing, update, Wi-Fi setup, offline, and connection-loss screens keep the modern style.
+
 ## Asset cache
 
 Every parsed payload enters the asset coordinator before the scheduler filters its mode.

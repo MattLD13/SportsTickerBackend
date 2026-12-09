@@ -30,6 +30,9 @@ _CONTENT_FAMILY_ORDER = {
 }
 
 
+DISPLAY_STYLES = frozenset({"modern", "throwback"})
+
+
 class PayloadValidationError(ValueError):
     """Report an invalid version two backend response."""
 
@@ -279,6 +282,7 @@ class TickerSettings:
     brightness: float
     scroll_speed: float
     inverted: bool
+    display_style: str
     data: Mapping[str, FrozenJson]
 
     @classmethod
@@ -290,7 +294,10 @@ class TickerSettings:
         mode = _string(data.get("mode"), "settings.mode", default="sports")
         presentation = _string(data.get("sports_presentation"), "settings.sports_presentation", default="rotation")
         pinned = _string(data.get("pinned_content_id"), "settings.pinned_content_id", default="")
-        assert mode is not None and presentation is not None and pinned is not None
+        style = _string(data.get("display_style"), "settings.display_style", default="modern")
+        assert mode is not None and presentation is not None and pinned is not None and style is not None
+        if style not in DISPLAY_STYLES:
+            raise PayloadValidationError("settings.display_style must be modern or throwback")
         return cls(
             mode=mode.strip().lower() or "sports",
             sports_presentation=presentation.strip().lower() or "rotation",
@@ -298,6 +305,7 @@ class TickerSettings:
             brightness=_number(data.get("brightness"), "settings.brightness", 100.0),
             scroll_speed=_number(data.get("scroll_speed"), "settings.scroll_speed", 0.05),
             inverted=_boolean(data.get("inverted"), "settings.inverted", False),
+            display_style=style,
             data=data,
         )
 
@@ -355,6 +363,7 @@ class TickerResponse:
                 settings.brightness,
                 settings.scroll_speed,
                 settings.inverted,
+                settings.display_style,
                 _thaw(settings.data),
             ),
             tuple((item.id, item.family, item.kind, item.is_shown, _thaw(item.data)) for item in self.content),
@@ -560,7 +569,7 @@ def _restore_pickled_response(serialized: tuple[Any, ...]) -> TickerResponse:
         data,
         update_request_id,
     ) = serialized
-    mode, presentation, pinned, brightness, scroll_speed, inverted, raw_settings = settings_data
+    mode, presentation, pinned, brightness, scroll_speed, inverted, style, raw_settings = settings_data
     settings = TickerSettings(
         mode,
         presentation,
@@ -568,6 +577,7 @@ def _restore_pickled_response(serialized: tuple[Any, ...]) -> TickerResponse:
         brightness,
         scroll_speed,
         inverted,
+        style,
         _frozen_mapping(raw_settings),
     )
     content = tuple(

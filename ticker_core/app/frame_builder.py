@@ -29,6 +29,20 @@ class ViewportSource(Protocol):
         """Return one scrolling viewport frame."""
 
 
+class AlertSource(Protocol):
+    """Draw one score alert frame over the previous base frame."""
+
+    def render(self, alert: Mapping[str, Any], elapsed: float, under: Image.Image | None = None) -> Image.Image:
+        """Return one complete alert frame."""
+
+
+class NewsSource(Protocol):
+    """Draw one news overlay over a complete frame."""
+
+    def apply(self, frame: Image.Image, item: Mapping[str, Any], elapsed: float) -> Image.Image:
+        """Return the frame with the news overlay."""
+
+
 class FrameBuilder:
     """Build one frame from a pure runtime decision."""
 
@@ -41,6 +55,9 @@ class FrameBuilder:
         viewport: ViewportSource,
         connection_status: ConnectionLostOverlay | None = None,
         geometry: FrameGeometry | None = None,
+        *,
+        throwback_alerts: AlertSource | None = None,
+        throwback_news: NewsSource | None = None,
     ) -> None:
         self._catalog = catalog
         self._utility = utility
@@ -49,6 +66,8 @@ class FrameBuilder:
         self._viewport = viewport
         self._connection_status = connection_status or ConnectionLostOverlay()
         self._geometry = geometry or FrameGeometry()
+        self._throwback_alerts = throwback_alerts
+        self._throwback_news = throwback_news
         self._last_base: Image.Image | None = None
         self._cached_content: Content | None = None
         self._cached_content_mapping: dict[str, Any] | None = None
@@ -56,7 +75,7 @@ class FrameBuilder:
     def visual_key(self, decision: FrameDecision, *, asset_revision: int | None = None) -> tuple[object, ...]:
         """Return the rendering-owned invalidation key for one decision."""
         timestamp = decision.wall_time.timestamp()
-        key: list[object] = [decision.kind, decision.mode, decision.payload_key]
+        key: list[object] = [decision.kind, decision.mode, decision.payload_key, decision.display_style]
         context = RenderContext(decision.wall_time)
         if decision.kind is FrameKind.STATIC and decision.content is not None:
             scene = ContentScene(self._content_data(decision.content), decision.mode, decision.content_elapsed or 0.0)
@@ -109,7 +128,7 @@ class FrameBuilder:
             frame = self._utility.offline(context, decision.offline_for or 0.0)
         elif decision.kind == FrameKind.SCORE_ALERT:
             base = False
-            frame = self._score_alerts.render(
+            frame = self._alerts(decision).render(
                 decision.alert or {},
                 decision.alert_elapsed or 0.0,
                 self._last_base,
@@ -123,6 +142,8 @@ class FrameBuilder:
             )
         elif decision.kind == FrameKind.SCROLL:
             frame = self._scroll_frame(decision)
+        elif decision.display_style == "throwback":
+            frame = self._render_content(context, _THROWBACK_EMPTY, decision.mode, 0.0)
         else:
             frame = self._utility.empty(context)
         frame = self._panel_frame(frame)
@@ -134,13 +155,29 @@ class FrameBuilder:
             FrameKind.SCORE_ALERT,
             FrameKind.WIFI_SETUP,
         }:
-            frame = self._news_banners.apply(frame, decision.news, decision.news_elapsed or 0.0)
+            frame = self._news(decision).apply(frame, decision.news, decision.news_elapsed or 0.0)
         frame = self._panel_frame(frame)
         if decision.connection_lost and decision.kind not in {FrameKind.STOPPED, FrameKind.SLEEP, FrameKind.OFFLINE}:
             frame = self._connection_status.apply(frame)
         if decision.update_failure is not None:
             frame = self._utility.update_overlay(frame, 0.0, failure_status=decision.update_failure["status"])
         return frame
+
+    def _alerts(self, decision: FrameDecision) -> AlertSource:
+        """Return the score alert renderer of the decision display style."""
+        if decision.display_style != "throwback":
+            return self._score_alerts
+        if self._throwback_alerts is None:
+            raise ValueError("The frame builder has no throwback score alert renderer.")
+        return self._throwback_alerts
+
+    def _news(self, decision: FrameDecision) -> NewsSource:
+        """Return the news renderer of the decision display style."""
+        if decision.display_style != "throwback":
+            return self._news_banners
+        if self._throwback_news is None:
+            raise ValueError("The frame builder has no throwback news renderer.")
+        return self._throwback_news
 
     def _panel_frame(self, frame: Image.Image) -> Image.Image:
         """Return one RGB frame before an overlay composes over it."""
@@ -177,6 +214,9 @@ class FrameBuilder:
     def _scroll_frame(self, decision: FrameDecision) -> Image.Image:
         offset = max(0, decision.scroll_offset or 0)
         return self._viewport.frame(offset, width=self._geometry.width, height=self._geometry.height)
+
+
+_THROWBACK_EMPTY = Content("throwback-empty", "empty", "", {"no_games": True, "display_style": "throwback"})
 
 
 def _content_mapping(content: Content) -> dict[str, Any]:
