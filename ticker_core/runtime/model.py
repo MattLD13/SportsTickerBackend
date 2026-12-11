@@ -13,6 +13,19 @@ from ticker_core.platform.wifi import WiFiSetupState
 
 
 DEFAULT_SCORE_ALERT_DURATION = 8.0
+NEWS_BANNER_SLIDE = 0.30
+NEWS_BANNER_HOLD_SPORTS = 6.4
+NEWS_BANNER_HOLD_STOCKS = 7.4
+
+
+def news_banner_duration(item: Mapping[str, Any] | None) -> float:
+    """Return the full visible duration for one news banner.
+
+    The duration includes the slide in and the slide out. A stock headline has
+    three lines, so it holds longer than a sports item.
+    """
+    hold = NEWS_BANNER_HOLD_STOCKS if (item or {}).get("domain") == "stocks" else NEWS_BANNER_HOLD_SPORTS
+    return NEWS_BANNER_SLIDE + hold + NEWS_BANNER_SLIDE
 
 
 class FrameKind(StrEnum):
@@ -159,7 +172,6 @@ class RuntimeConfig:
     alert_duration: float = DEFAULT_SCORE_ALERT_DURATION
     news_max_age: float = 300.0
     news_dedupe_age: float = 3600.0
-    news_duration: float = 6.0
     update_failure_duration: float = 10.0
 
     def __post_init__(self) -> None:
@@ -176,7 +188,6 @@ class RuntimeConfig:
             self.alert_duration,
             self.news_max_age,
             self.news_dedupe_age,
-            self.news_duration,
             self.update_failure_duration,
         ):
             if value < 0:

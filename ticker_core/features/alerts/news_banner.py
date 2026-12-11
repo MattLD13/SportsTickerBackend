@@ -21,14 +21,12 @@ from PIL import Image, ImageDraw
 
 from ticker_core.rendering.fonts import load_monospace_font
 from ticker_core.rendering.pixels import draw_hybrid_text, draw_tiny_text
+from ticker_core.runtime.model import NEWS_BANNER_SLIDE as SLIDE, news_banner_duration
 
 PANEL_W = 384
 PANEL_H = 32
 
 BANNER_W = 192          # exactly half the panel
-SLIDE = 0.30            # seconds to arrive, and to leave
-HOLD_TRADE = 6.4
-HOLD_NEWS = 7.4         # a headline is three lines, so it needs longer
 
 AMBER = (255, 176, 20)      # sports news
 CYAN = (70, 175, 255)       # stock news
@@ -53,11 +51,6 @@ _NEWS_KIND_STYLES = {
 }
 
 TEXT_COLS = 35          # characters per line at a 5px advance in 178px
-
-
-def news_banner_duration(item):
-    hold = HOLD_NEWS if (item or {}).get('domain') == 'stocks' else HOLD_TRADE
-    return SLIDE + hold + SLIDE
 
 
 def _ease_out(v):

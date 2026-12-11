@@ -9,13 +9,12 @@ from PIL import Image, ImageDraw
 
 from ticker_core.features.sports.renderer import LogoSource, pixel_text
 from ticker_core.rendering import FontSet
-from ticker_core.runtime.model import DEFAULT_SCORE_ALERT_DURATION
+from ticker_core.runtime.model import DEFAULT_SCORE_ALERT_DURATION, news_banner_duration
 
 from .news_banner import PreparedNewsBannerRenderer
 from .score_alert import PreparedScoreAlertRenderer
 
 PANEL_H = 32
-SLIDE = 0.30
 BANNER_W = 192
 
 
@@ -44,12 +43,6 @@ def _luma(color: tuple[int, int, int]) -> float:
 def score_alert_duration(alert: Mapping[str, Any] | None) -> float:
     """Return the full visible duration for one score alert."""
     return DEFAULT_SCORE_ALERT_DURATION
-
-
-def news_banner_duration(item: Mapping[str, Any] | None) -> float:
-    """Return the full visible duration for one news banner."""
-    hold = 7.4 if (item or {}).get("domain") == "stocks" else 6.4
-    return SLIDE + hold + SLIDE
 
 
 class ScoreAlertRenderer:

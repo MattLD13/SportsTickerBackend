@@ -25,6 +25,7 @@ from .model import (
     StripLayout,
     UpdateRequest,
     frozen_mapping,
+    news_banner_duration,
 )
 
 
@@ -627,7 +628,7 @@ class TickerRuntime:
 
     def _activate_news(self, now: float) -> None:
         """Start the next fresh news overlay over any base scene."""
-        if self._active_news is not None and now - self._active_news.started_at >= self.config.news_duration:
+        if self._active_news is not None and now - self._active_news.started_at >= news_banner_duration(self._active_news.data):
             self._active_news = None
         if self._active_news is None:
             item = self._pop_fresh(self._news, self.config.news_max_age, now)

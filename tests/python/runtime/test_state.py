@@ -15,6 +15,7 @@ def _response(
     presentation: str = "rotation",
     state: str = "in",
     alerts: tuple[dict, ...] = (),
+    news: tuple[dict, ...] = (),
     game_count: int = 1,
     live_delay_mode: bool = False,
     live_delay_seconds: int = 0,
@@ -35,7 +36,7 @@ def _response(
             "snapshot": {"ticker_id": "ticker-1", "revision": 1, "observed_at": "2026-08-11T00:00:00+00:00", "stale": False},
             "settings": {"mode": mode, "sports_presentation": presentation, "pinned_content_id": "game" if presentation == "pinned" else "", "live_delay_mode": live_delay_mode, "live_delay_seconds": live_delay_seconds, "brightness": 75, "scroll_speed": 0.04, "inverted": True},
             "content": {"sports": games},
-            "events": {"alerts": [{"event_id": alert["id"], "kind": "score", "payload": alert} for alert in alerts], "news": []}, "health": {"provider": "refresh", "healthy": True, "error": None},
+            "events": {"alerts": [{"event_id": alert["id"], "kind": "score", "payload": alert} for alert in alerts], "news": [{"event_id": item["id"], "kind": "news", "payload": item} for item in news]}, "health": {"provider": "refresh", "healthy": True, "error": None},
             "meta": {"pairing": {"paired": True, "code": None}},
         }
     )
@@ -215,6 +216,27 @@ def test_score_alert_stays_on_the_led_for_eight_seconds() -> None:
     assert runtime.next_frame().kind is FrameKind.SCORE_ALERT
     clock[0] = 8.0
     assert runtime.next_frame().kind is not FrameKind.SCORE_ALERT
+
+
+@pytest.mark.parametrize(("domain", "duration"), [("sports", 7.0), ("stocks", 8.0)])
+def test_news_banner_stays_up_until_its_slide_out_completes(domain, duration) -> None:
+    clock = [0.0]
+    runtime = _runtime(clock)
+    snapshot = runtime.accept_response(_response(news=(
+        {"id": "news-1", "domain": domain, "kind": "TRADE", "text": "ACQUIRE PLAYER"},
+        {"id": "news-2", "domain": domain, "kind": "TRADE", "text": "ACQUIRE OTHER"},
+    )))
+    runtime.install_strip(snapshot.strip_key, StripLayout(10, (StripSegment("game", 10),)))
+
+    assert runtime.next_frame().news["id"] == "news-1"
+    clock[0] = duration - 0.01
+    frame = runtime.next_frame()
+    assert frame.news["id"] == "news-1"
+    assert frame.news_elapsed == pytest.approx(duration - 0.01)
+    clock[0] = duration
+    assert runtime.next_frame().news["id"] == "news-2"
+    clock[0] = 2 * duration
+    assert runtime.next_frame().news is None
 
 
 def test_score_alerts_queue_in_fifo_order_for_full_residence() -> None:
